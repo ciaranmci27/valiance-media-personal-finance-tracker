@@ -187,9 +187,11 @@ async function main() {
     check(Object.keys(saved.accounts).sort(), [
       "accounts_receivable",
       "deferred_revenue",
+      "opening_retained_earnings",
       "unbilled_revenue",
+      "uncategorized_income",
     ]);
-    // The first connection starts the accrual view on the first of a year, and creates its three lines once.
+    // The first connection starts the accrual view on the first of a year, and creates its accounts once.
     check(
       await asSystem(() =>
         one<string>(

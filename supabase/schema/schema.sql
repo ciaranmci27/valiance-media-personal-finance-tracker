@@ -2617,8 +2617,10 @@ CREATE OR REPLACE FUNCTION accounting.accrual_accounts()
 AS $function$
 DECLARE result jsonb:='{}'; p record; found_id uuid;
 BEGIN
- -- The accrual view's own balance sheet lines, created once. No real journal line ever posts to them: the guard refuses it.
- FOR p IN SELECT * FROM (VALUES('accounts_receivable','Invoices receivable','asset','receivable',1),('unbilled_revenue','Unbilled work','asset','receivable',2),('deferred_revenue','Billed in advance','liability','deferred_revenue',3)) v(purpose,name,type,subtype,n) ORDER BY n LOOP
+ -- Every account the accrual view stands on, created once when missing. The receivable, unbilled and billed-in-advance lines are
+ -- computed, never posted: the guard refuses a real journal line on them.
+ FOR p IN SELECT * FROM (VALUES('accounts_receivable','Invoices receivable','asset','receivable',1),('unbilled_revenue','Unbilled work','asset','receivable',2),('deferred_revenue','Billed in advance','liability','deferred_revenue',3),
+  ('opening_retained_earnings','Opening retained earnings','equity','retained_earnings',4),('uncategorized_income','Uncategorized income','income','uncategorized',5)) v(purpose,name,type,subtype,n) ORDER BY n LOOP
   SELECT id INTO found_id FROM accounting.accounts WHERE system_purpose=p.purpose;
   IF found_id IS NULL THEN INSERT INTO accounting.accounts(name,type,subtype,system_purpose) VALUES(p.name,p.type,p.subtype,p.purpose) RETURNING id INTO found_id; END IF;
   result:=result||jsonb_build_object(p.purpose,found_id);

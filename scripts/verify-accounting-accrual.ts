@@ -730,7 +730,93 @@ async function main() {
         "HEAD already has the accrual basis; the byte-for-byte cash comparison runs before it is committed.",
       );
 
+    checks += await booksWithoutRoles();
     console.log(`Accrual basis: ${checks} checks passed.`);
+  } finally {
+    await db.close();
+  }
+}
+
+/**
+ * Books imported from elsewhere never assigned the opening retained earnings
+ * or uncategorized income roles. Connecting a source creates every account
+ * the accrual view stands on, so its reports run instead of refusing.
+ */
+async function booksWithoutRoles() {
+  const db = await accountingTestDb("migrations", {
+    withoutRoles: ["opening_retained_earnings", "uncategorized_income"],
+  });
+  let checks = 0;
+  try {
+    const one = async <T>(sql: string, params: unknown[] = []) =>
+      (await db.query<{ r: T }>(sql, params)).rows[0].r;
+    const cmd = (c: object) =>
+      one<any>(
+        "SELECT accounting.operate(jsonb_build_object('key',$1::text,'command',$2::jsonb)) r",
+        [randomUUID(), JSON.stringify(c)],
+      );
+    const system = async <T>(sql: string) => {
+      await db.exec("RESET ROLE");
+      try {
+        return await one<T>(sql);
+      } finally {
+        await db.exec("SET ROLE authenticated");
+      }
+    };
+    const revenue = await system<string>(
+      "SELECT id r FROM accounting.accounts WHERE name='Service revenue'",
+    );
+    const client = randomUUID();
+    await cmd({
+      type: "party.save",
+      id: client,
+      expected_version: 0,
+      name: "Imported Client",
+      roles: ["client"],
+    });
+    const saved = await cmd({
+      type: "invoice_source.save",
+      id: randomUUID(),
+      expected_version: 0,
+      name: "PM app",
+      base_url: "https://pm.example.com",
+      api_key_encrypted: "v1:key",
+      account_map: { hourly: revenue, fixed: revenue, recurring: revenue },
+      party_map: { a: client },
+    });
+    const roles = await system<Record<string, string>>(
+      "SELECT jsonb_object_agg(system_purpose,name) r FROM accounting.accounts WHERE system_purpose IN ('opening_retained_earnings','uncategorized_income')",
+    );
+    assert.deepEqual(
+      roles,
+      {
+        opening_retained_earnings: "Opening retained earnings",
+        uncategorized_income: "Uncategorized income",
+      },
+      "connecting a source creates the missing roles",
+    );
+    checks++;
+    assert.ok(
+      saved.accounts.opening_retained_earnings &&
+        saved.accounts.uncategorized_income,
+      "the save names every accrual account",
+    );
+    checks++;
+    const report = await one<any>("SELECT accounting.report('summary',$1) r", [
+      JSON.stringify({
+        from: "2026-12-01",
+        to: "2026-12-06",
+        mode: "working",
+        basis: "accrual",
+      }),
+    ]);
+    assert.equal(
+      report.totals.income_cents,
+      "0",
+      "an empty month earns nothing",
+    );
+    checks++;
+    return checks;
   } finally {
     await db.close();
   }

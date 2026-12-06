@@ -8,6 +8,7 @@ import { fixtureOwner } from "../src/lib/accounting/fixtures";
 
 export async function accountingTestDb(
   source: "migrations" | "canonical" = "migrations",
+  options: { withoutRoles?: string[] } = {},
 ) {
   const db = new PGlite();
   try {
@@ -31,18 +32,42 @@ export async function accountingTestDb(
     );
     // Production seeds no accounts; the suites expect the system roles an
     // owner assigns on the Accounts screen, so the fixture creates them here.
+    // A suite can leave roles out to stand for books that never assigned them.
+    const roles = [
+      [
+        "Uncategorized income",
+        "income",
+        "uncategorized",
+        "uncategorized_income",
+      ],
+      [
+        "Uncategorized expense",
+        "expense",
+        "uncategorized",
+        "uncategorized_expense",
+      ],
+      [
+        "Opening retained earnings",
+        "equity",
+        "retained_earnings",
+        "opening_retained_earnings",
+      ],
+      ["Transfers in transit", "asset", "transit", "transfers_in_transit"],
+      ["Undeposited funds", "asset", "undeposited", "undeposited_funds"],
+      ["Due to shareholder", "liability", "loan", "due_to_shareholder"],
+      ["Owner distributions", "equity", "owner_equity", "distributions"],
+      ["Owner contributions", "equity", "owner_equity", "contributions"],
+      ["Officer wages", "expense", "payroll_expense", "officer_wages"],
+      [
+        "Employer payroll taxes",
+        "expense",
+        "payroll_expense",
+        "employer_payroll_taxes",
+      ],
+      ["Merchant fees", "expense", "operating_expense", "merchant_fees"],
+    ].filter((role) => !options.withoutRoles?.includes(role[3]));
     await db.exec(`INSERT INTO accounting.accounts(name,type,subtype,system_purpose) VALUES
-      ('Uncategorized income','income','uncategorized','uncategorized_income'),
-      ('Uncategorized expense','expense','uncategorized','uncategorized_expense'),
-      ('Opening retained earnings','equity','retained_earnings','opening_retained_earnings'),
-      ('Transfers in transit','asset','transit','transfers_in_transit'),
-      ('Undeposited funds','asset','undeposited','undeposited_funds'),
-      ('Due to shareholder','liability','loan','due_to_shareholder'),
-      ('Owner distributions','equity','owner_equity','distributions'),
-      ('Owner contributions','equity','owner_equity','contributions'),
-      ('Officer wages','expense','payroll_expense','officer_wages'),
-      ('Employer payroll taxes','expense','payroll_expense','employer_payroll_taxes'),
-      ('Merchant fees','expense','operating_expense','merchant_fees');
+      ${roles.map((role) => `(${role.map((value) => `'${value}'`).join(",")})`).join(",\n      ")};
       INSERT INTO accounting.accounts(name,type,subtype) VALUES
       ('Cash on hand','asset','cash'),('Business checking','asset','bank'),('Business credit card','liability','card'),
       ('Service revenue','income','revenue'),('Software','expense','operating_expense'),('Office expenses','expense','operating_expense');`);

@@ -20,6 +20,8 @@ interface StatCardProps {
   subtitle?: React.ReactNode;
   /** The figure is not known yet: hold its place instead of printing a zero. */
   loading?: boolean;
+  /** The figure could not be read: say so instead of printing a zero. The subtitle says why. */
+  unavailable?: boolean;
 }
 
 export function StatCard({
@@ -33,6 +35,7 @@ export function StatCard({
   invertTrend = false,
   subtitle,
   loading = false,
+  unavailable = false,
 }: StatCardProps) {
   const { isHidden, isRevealed, showValue, hoverProps } = useMaskedHover();
 
@@ -111,6 +114,10 @@ export function StatCard({
               <Skeleton className="mt-0.5 h-6 w-28 lg:h-[30px] @max-[220px]:h-5!" />
               <span className="sr-only">Loading {title}</span>
             </>
+          ) : unavailable ? (
+            <p className="text-2xl lg:text-3xl @max-[220px]:text-xl! font-bold tracking-tight leading-none mt-0.5 text-muted-foreground">
+              Unavailable
+            </p>
           ) : (
             <p
               className={cn(
@@ -135,7 +142,7 @@ export function StatCard({
       </div>
 
       {loading && <Skeleton className="mt-3.5 h-4 w-24" />}
-      {!loading && percentageChange !== null && (
+      {!loading && !unavailable && percentageChange !== null && (
         <div className="mt-3.5 flex items-center gap-2">
           <div
             className={cn(
@@ -169,7 +176,7 @@ export function StatCard({
           <span className="text-xs text-zinc-500">vs last month</span>
         </div>
       )}
-      {!loading && percentageChange === null && subtitle && (
+      {!loading && (unavailable || percentageChange === null) && subtitle && (
         <p className="mt-3.5 text-xs text-zinc-500">{subtitle}</p>
       )}
     </div>

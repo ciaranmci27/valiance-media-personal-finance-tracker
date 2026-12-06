@@ -50,7 +50,10 @@ import {
 } from "@/lib/accounting/transactions";
 import type { BooksMetadata } from "./types";
 import { useAccountingRead } from "./use-accounting-read";
-import { syncOverdue, type ReceivablesView } from "@/lib/accounting/receivables";
+import {
+  syncOverdue,
+  type ReceivablesView,
+} from "@/lib/accounting/receivables";
 import {
   earnedReportFilter,
   overviewReportFilter,
@@ -557,11 +560,14 @@ export function AccountingOverview({
             title="Earned this month"
             value={cents(earnedRead.data?.totals.income_cents)}
             loading={earnedRead.loading && !earnedRead.data}
+            unavailable={!earnedRead.data && !!earnedRead.error}
             icon={<Briefcase className="h-5 w-5" />}
             className="stagger-4"
             subtitle={
-              earnedParts(earnedRead.data) ||
-              "Invoiced or not, on the accrual basis"
+              !earnedRead.data && earnedRead.error
+                ? "The accrual report did not load"
+                : earnedParts(earnedRead.data) ||
+                  "Invoiced or not, on the accrual basis"
             }
           />
         )}
