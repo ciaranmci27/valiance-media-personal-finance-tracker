@@ -3802,6 +3802,31 @@ BEGIN
   WHERE EXISTS(SELECT 1 FROM accounting.bank_accounts b WHERE b.connection_id=c.id AND NOT b.is_closed)
    AND (c.status<>'active' OR coalesce(c.last_success_at,c.created_at)<now()-interval '24 hours')
   UNION ALL
+  -- An invoice source whose key was refused, or that is connected but has not synced for a day: paid invoices stop reaching the books.
+  -- A source the owner paused or disconnected never alerts.
+  SELECT 'invoice_sync_down','alert',s.id::text||':'||coalesce(extract(epoch FROM s.last_synced_at)::text,'never'),
+   s.name||CASE WHEN s.status='auth_failed' THEN ' refused the invoice sync key' ELSE ' invoices have not synced for over a day' END,
+   'Last successful sync: '||coalesce(to_char(s.last_synced_at AT TIME ZONE zone,'Mon FMDD, YYYY HH24:MI'),'never')
+    ||CASE WHEN s.last_error<>'' THEN '. Last error: '||left(s.last_error,200) ELSE '' END
+    ||CASE WHEN s.status='auth_failed' THEN '. Paste a new key on the invoice sources screen.' ELSE '. New and paid invoices do not reach the books until it syncs.' END,
+   to_jsonb(coalesce(s.last_synced_at,s.created_at)),NULL::numeric,'/accounting?view=manage&section=invoices'
+  FROM accounting.invoice_sources s
+  WHERE s.status='auth_failed' OR (s.status='active' AND coalesce(s.last_synced_at,s.created_at)<now()-interval '24 hours')
+  UNION ALL
+  -- A payment push the invoicing app refused. A new link leaves the invoice unpaid there; an unlinked
+  -- one leaves the payment recorded there while the books no longer have it. Either waits for a retry.
+  SELECT 'payment_push_failed','alert',p.id::text,
+   'Payment for '||coalesce(nullif(i.number,''),'an invoice')
+    ||CASE WHEN p.removed_at IS NULL THEN ' did not reach ' ELSE ' could not be removed from ' END||s.name,
+   accounting.usd_text(p.amount_cents)
+    ||CASE WHEN p.removed_at IS NULL THEN ' linked on '||to_char(e.entry_date,'Mon FMDD, YYYY')||' was refused'
+      ELSE ' unlinked in the books is still recorded there' END
+    ||CASE WHEN p.last_error<>'' THEN ': '||left(p.last_error,200) ELSE '' END||'. Retry it on the invoice sources screen.',
+   to_jsonb(p.updated_at),p.amount_cents::numeric,'/accounting?view=manage&section=invoices'
+  FROM accounting.invoice_payments p JOIN accounting.invoices i ON i.id=p.invoice_id JOIN accounting.invoice_sources s ON s.id=i.source_id
+   JOIN accounting.journal_entries e ON e.id=p.entry_id
+  WHERE p.sync_state='failed'
+  UNION ALL
   -- One large transaction still waiting for review after two days.
   (SELECT 'large_unreviewed','alert',w.id::text,
    'Unreviewed '||accounting.usd_text(w.magnitude)||CASE WHEN w.uncategorized THEN ' uncategorized' ELSE '' END||' transaction',

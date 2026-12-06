@@ -308,13 +308,43 @@ async function main() {
     (assert.throws(() => sourceBaseUrl(bad), /address/i), checks++);
   // A source that stopped pulling says so; one that was never meant to run does not.
   const noon = Date.parse("2026-11-06T12:00:00Z");
-  check(syncOverdue({ status: "active", last_synced_at: "2026-11-06T02:00:00Z" }, noon), false);
-  check(syncOverdue({ status: "active", last_synced_at: "2026-11-05T11:59:00Z" }, noon), true);
+  check(
+    syncOverdue(
+      { status: "active", last_synced_at: "2026-11-06T02:00:00Z" },
+      noon,
+    ),
+    false,
+  );
+  check(
+    syncOverdue(
+      { status: "active", last_synced_at: "2026-11-05T11:59:00Z" },
+      noon,
+    ),
+    true,
+  );
   check(syncOverdue({ status: "active", last_synced_at: null }, noon), true);
-  check(syncOverdue({ status: "paused", last_synced_at: "2026-10-18T23:44:00Z" }, noon), false);
+  check(
+    syncOverdue(
+      { status: "paused", last_synced_at: "2026-10-18T23:44:00Z" },
+      noon,
+    ),
+    false,
+  );
   // A refused key is skipped by the hourly job, so it warns however recent its last pull.
-  check(syncOverdue({ status: "auth_failed", last_synced_at: "2026-11-06T11:00:00Z" }, noon), true);
-  check(syncOverdue({ status: "disconnected", last_synced_at: "2026-10-18T23:44:00Z" }, noon), false);
+  check(
+    syncOverdue(
+      { status: "auth_failed", last_synced_at: "2026-11-06T11:00:00Z" },
+      noon,
+    ),
+    true,
+  );
+  check(
+    syncOverdue(
+      { status: "disconnected", last_synced_at: "2026-10-18T23:44:00Z" },
+      noon,
+    ),
+    false,
+  );
   check(
     sourceBaseUrl("https://pm.example.com/base/").href,
     "https://pm.example.com/base",
@@ -406,6 +436,11 @@ async function main() {
   };
   const sql = <T>(text: string, params: unknown[] = []) =>
     asSystem(async () => (await db.query<{ r: T }>(text, params)).rows[0]?.r);
+  // What Alex's daily digest reads: the books' alerts of one kind.
+  const alerts = async (kind: string) =>
+    (
+      await db.query<{ r: any }>("SELECT accounting.attention('{}') r")
+    ).rows[0].r.items.filter((i: any) => i.kind === kind);
   const rpc: InvoiceRpc = async (command) => {
     await db.exec("RESET ROLE; SET ROLE service_role");
     try {
@@ -711,6 +746,17 @@ async function main() {
     await run();
     let l4 = await link(d4.id);
     check([l4.sync_state, l4.last_error], ["failed", "Scripted 422"]);
+    // A payment the invoicing app refused pings the owner until it is retried.
+    const refused = await alerts("payment_push_failed");
+    check(
+      [
+        refused.length,
+        refused[0]?.severity,
+        refused[0]?.amount_cents,
+        refused[0]?.title,
+      ],
+      [1, "alert", "100000", "Payment for INV-4 did not reach PM app"],
+    );
     await cmd({
       type: "invoice.retry",
       id: l4.id,
@@ -722,6 +768,7 @@ async function main() {
       [l4.sync_state, app.state.invoices.get("4")!.status],
       ["synced", "paid"],
     );
+    check((await alerts("payment_push_failed")).length, 0);
 
     // ---- A discarded deposit takes its payment back off the source ----------------------
     const entry4 = await cmd({
@@ -735,6 +782,21 @@ async function main() {
       reason: "Duplicate",
     });
     check(!!entry4, true);
+    // A removal the invoicing app refused says the payment is still recorded there.
+    app.state.failures.push({ method: "DELETE", status: 422 });
+    await run();
+    l4 = await link(d4.id);
+    check(l4.sync_state, "failed");
+    const stuck = await alerts("payment_push_failed");
+    check(
+      [stuck.length, stuck[0]?.title],
+      [1, "Payment for INV-4 could not be removed from PM app"],
+    );
+    await cmd({
+      type: "invoice.retry",
+      id: l4.id,
+      expected_version: l4.version,
+    });
     await run();
     l4 = await link(d4.id);
     check(
@@ -867,6 +929,12 @@ async function main() {
       ],
       ["error", "auth_failed"],
     );
+    // A refused key pings the owner at once: nothing syncs until a new key is saved.
+    const down = await alerts("invoice_sync_down");
+    check(
+      [down.length, down[0]?.severity, down[0]?.title],
+      [1, "alert", "PM app refused the invoice sync key"],
+    );
     check(
       await sql<boolean>(
         "SELECT lease_run_id IS NULL r FROM accounting.invoice_sources",
@@ -894,6 +962,22 @@ async function main() {
     );
     result = await run();
     check(result.sources[0].status, "synced");
+    check((await alerts("invoice_sync_down")).length, 0);
+    // A connected source silent for over a day pings too; one the owner paused never does.
+    await sql(
+      "UPDATE accounting.invoice_sources SET last_synced_at=now()-interval '25 hours' RETURNING 1 r",
+    );
+    check(
+      (await alerts("invoice_sync_down")).map((a: any) => a.title),
+      ["PM app invoices have not synced for over a day"],
+    );
+    await sql(
+      "UPDATE accounting.invoice_sources SET status='paused' RETURNING 1 r",
+    );
+    check((await alerts("invoice_sync_down")).length, 0);
+    await sql(
+      "UPDATE accounting.invoice_sources SET status='active',last_synced_at=now() RETURNING 1 r",
+    );
 
     // ---- Deposits from before the connection wait for the owner's batch review ----------
     await sql(

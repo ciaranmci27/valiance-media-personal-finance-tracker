@@ -1737,7 +1737,7 @@ export const API_OPERATIONS = [
     tag: "Books",
     summary: "What needs the owner",
     description:
-      "Whether anything in the books is genuinely wrong. Alerts: a gap between the books and the bank lasting over a day, a bank feed down or silent for a day, a single transaction over $1,000 waiting for review for two days, a likely duplicate charge, drafts that do not balance, bank lines left out of a closed month. Info: the review backlog, contacts and rules waiting for approval, what still sits in Uncategorized. Each item keeps the same id while the issue lasts. `alert` is true only when an alert item exists.",
+      "Whether anything in the books is genuinely wrong. Alerts: a gap between the books and the bank lasting over a day, a bank feed down or silent for a day, an invoice source whose key was refused or that has not synced for a day, a payment push the invoicing app refused, a single transaction over $1,000 waiting for review for two days, a likely duplicate charge, drafts that do not balance, bank lines left out of a closed month. Info: the review backlog, contacts and rules waiting for approval, invoices paid at the source that no deposit explains, what still sits in Uncategorized. Each item keeps the same id while the issue lasts. `alert` is true only when an alert item exists.",
     query: z
       .object({
         include_info: z
@@ -1766,8 +1766,12 @@ export const API_OPERATIONS = [
             "possible_duplicate",
             "unbalanced_drafts",
             "closed_month_unmatched",
+            "invoice_sync_down",
+            "payment_push_failed",
             "review_backlog",
             "suggested_contacts",
+            "suggested_rules",
+            "invoice_paid_unexplained",
             "uncategorized",
           ]),
           title: z.string(),

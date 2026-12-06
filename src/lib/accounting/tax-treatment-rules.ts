@@ -112,6 +112,8 @@ const PURPOSE_CONCEPT: Record<string, TaxConcept> = {
   officer_wages: "officer_wages",
   meals: "meals",
   travel: "travel",
+  // Short payments written off against an invoice net against the income they reduce.
+  invoice_adjustments: "ordinary_income",
 };
 
 function purposeLabel(purpose: string): string {

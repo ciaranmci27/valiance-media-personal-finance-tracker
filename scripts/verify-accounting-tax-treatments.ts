@@ -152,6 +152,18 @@ const one = (
     one([c], [profile(c, "consulting")]).s?.concept === "ordinary_income" &&
       one([c], [profile(c, "consulting")]).s?.deductible_bps === 10000,
   );
+  const adj = account("Invoice adjustments", "income");
+  check(
+    "the invoice adjustments account is ordinary income from its purpose",
+    (() => {
+      const { s } = one([adj], [profile(adj, "invoice_adjustments")]);
+      return (
+        s?.concept === "ordinary_income" &&
+        s.confidence === "certain" &&
+        s.source === "purpose"
+      );
+    })(),
+  );
   for (const p of [
     "contractors",
     "software",
