@@ -495,9 +495,11 @@ export function AccountingOverview({
             className="shrink-0 text-warning"
           />
           <p className="min-w-0 flex-1">
-            {overdueSource.last_synced_at
-              ? `Invoices last synced ${timestampLabel(overdueSource.last_synced_at)}.`
-              : "Invoices have not synced yet."}{" "}
+            {overdueSource.status === "auth_failed"
+              ? `Invoices stopped syncing${overdueSource.last_synced_at ? ` after ${timestampLabel(overdueSource.last_synced_at)}` : ""}: the source refused its key.`
+              : overdueSource.last_synced_at
+                ? `Invoices last synced ${timestampLabel(overdueSource.last_synced_at)}.`
+                : "Invoices have not synced yet."}{" "}
             New invoices and payments will not show until they do.
           </p>
           <Button variant="outline" size="sm" onClick={onInvoiceSources}>

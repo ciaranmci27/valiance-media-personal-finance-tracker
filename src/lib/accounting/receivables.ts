@@ -89,14 +89,18 @@ export interface InvoiceSource {
   }[];
 }
 /**
- * An active source that has not pulled for a day, the same test as the accrual
- * report's stale_sources: the hourly job runs 24 times in that window, so
- * something is wrong. Only a pull counts; a payment pushed back moves nothing.
+ * A source that should be syncing and is not. An active source that has not
+ * pulled for a day (the accrual report's stale_sources test): the hourly job
+ * runs 24 times in that window, so something is wrong. Only a pull counts; a
+ * payment pushed back moves nothing. A refused key always counts, because the
+ * hourly job skips that source until the owner saves a new key; the accrual
+ * report does not flag it. A source the owner paused or disconnected does not.
  */
 export function syncOverdue(
   source: Pick<InvoiceSource, "status" | "last_synced_at">,
   now = Date.now(),
 ): boolean {
+  if (source.status === "auth_failed") return true;
   if (source.status !== "active") return false;
   if (!source.last_synced_at) return true;
   return now - Date.parse(source.last_synced_at) > 24 * 60 * 60 * 1000;

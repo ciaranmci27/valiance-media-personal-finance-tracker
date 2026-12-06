@@ -78,7 +78,12 @@ export async function pushOne(
       external_payment_id: push.external_payment_id,
     });
   } catch (error) {
-    if (error instanceof InvoiceSourceError && error.code === "auth")
+    // Neither counts against the link: a refused key stops the source for the
+    // owner, and switched-off invoicing pauses the whole run until next hour.
+    if (
+      error instanceof InvoiceSourceError &&
+      (error.code === "auth" || error.code === "switched_off")
+    )
       throw error;
     if (
       error instanceof InvoiceSourceError &&

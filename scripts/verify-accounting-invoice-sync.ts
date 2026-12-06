@@ -54,6 +54,8 @@ type AppInvoice = {
 function fakeApp() {
   const state = {
     key: "secret-key",
+    /** Client invoicing switched off in the source workspace. */
+    moduleOff: false,
     invoices: new Map<string, AppInvoice>(),
     time: [] as { project_id: string; date: string; amount: number }[],
     scheduled: [] as {
@@ -90,6 +92,14 @@ function fakeApp() {
       return reply(401, {
         success: false,
         error: { code: "UNAUTHORIZED", message: "Invalid API key" },
+      });
+    if (state.moduleOff)
+      return reply(403, {
+        success: false,
+        error: {
+          code: "MODULE_OFF",
+          message: "Client invoicing is switched off for this workspace.",
+        },
       });
     const failure =
       state.failures[0]?.method === method ? state.failures.shift() : undefined;
@@ -302,6 +312,9 @@ async function main() {
   check(syncOverdue({ status: "active", last_synced_at: "2026-11-05T11:59:00Z" }, noon), true);
   check(syncOverdue({ status: "active", last_synced_at: null }, noon), true);
   check(syncOverdue({ status: "paused", last_synced_at: "2026-10-18T23:44:00Z" }, noon), false);
+  // A refused key is skipped by the hourly job, so it warns however recent its last pull.
+  check(syncOverdue({ status: "auth_failed", last_synced_at: "2026-11-06T11:00:00Z" }, noon), true);
+  check(syncOverdue({ status: "disconnected", last_synced_at: "2026-10-18T23:44:00Z" }, noon), false);
   check(
     sourceBaseUrl("https://pm.example.com/base/").href,
     "https://pm.example.com/base",
@@ -774,6 +787,75 @@ async function main() {
       "The source returned invoices the books do not understand.",
     );
     app.state.invoices.delete("bad");
+
+    // ---- A feature switched off at the source pauses the sync; it is tried again ------------
+    // On 2026-11-21 this answer marked the source "key refused" and the hourly job stopped for good.
+    // A payment waiting to reach the source keeps its retries however long invoicing stays off.
+    app.invoice("6", "proj-a", "2026-05-20", 450, [
+      {
+        id: "6a",
+        item_type: "fixed",
+        description: "Paused",
+        amount: 450,
+        service_start_date: null,
+        service_end_date: null,
+      },
+    ]);
+    const d6 = await deposit("2026-05-21", "45000");
+    app.state.failures.push({ method: "POST", status: 500 });
+    await run();
+    let l6 = await link(d6.id);
+    check([l6.sync_state, l6.attempts], ["pending", 1]);
+    app.state.moduleOff = true;
+    for (let hour = 0; hour < 10; hour++) {
+      await sql(
+        "UPDATE accounting.invoice_payments SET next_attempt_at=now()-interval '1 minute' WHERE id=$1 RETURNING 1 r",
+        [l6.id],
+      );
+      await sql(
+        "UPDATE accounting.invoice_sources SET last_synced_at=now()-interval '1 hour' RETURNING 1 r",
+      );
+      await run();
+    }
+    l6 = await link(d6.id);
+    check([l6.sync_state, l6.attempts], ["pending", 1], "no retries spent");
+    result = await run();
+    check(
+      [
+        result.sources[0].status,
+        await sql<string>("SELECT status r FROM accounting.invoice_sources"),
+        await sql<string>(
+          "SELECT last_error r FROM accounting.invoice_sources",
+        ),
+      ],
+      [
+        "error",
+        "active",
+        "Client invoicing is switched off for this workspace.",
+      ],
+    );
+    // The hourly job takes it again once the last good pull is an hour old.
+    await sql(
+      "UPDATE accounting.invoice_sources SET last_synced_at=now()-interval '1 hour' RETURNING 1 r",
+    );
+    check(await rpc({ action: "due" }), [source], "due again next hour");
+    app.state.moduleOff = false;
+    await sql(
+      "UPDATE accounting.invoice_payments SET next_attempt_at=now()-interval '1 minute' WHERE id=$1 RETURNING 1 r",
+      [l6.id],
+    );
+    result = await run();
+    check(
+      [
+        result.sources[0].status,
+        await sql<string>(
+          "SELECT last_error r FROM accounting.invoice_sources",
+        ),
+        (await link(d6.id)).sync_state,
+        app.state.invoices.get("6")!.status,
+      ],
+      ["synced", "", "synced", "paid"],
+    );
 
     // ---- A refused key stops the source until the owner pastes a new one -------------------
     app.state.key = "second-key";

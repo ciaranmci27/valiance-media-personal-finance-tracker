@@ -24,7 +24,8 @@ export class InvoiceSourceError extends Error {
       | "invalid_url"
       | "invalid_response"
       | "unreachable"
-      | "not_configured",
+      | "not_configured"
+      | "switched_off",
     message: string,
   ) {
     super(message);
@@ -352,14 +353,45 @@ function parse<T>(schema: z.ZodType<T>, body: string, what: string): T {
 /** The source's own error message, trimmed to one plain line, never the request. */
 export function sourceMessage(body: string, fallback: string): string {
   try {
-    const message = (JSON.parse(body) as { error?: { message?: unknown } })
-      ?.error?.message;
+    const error = (JSON.parse(body) as { error?: unknown })?.error;
+    const message =
+      typeof error === "string"
+        ? error
+        : (error as { message?: unknown } | undefined)?.message;
     if (typeof message === "string" && message.trim())
       return message.replace(/\s+/g, " ").trim().slice(0, 300);
   } catch {
     /* Not JSON: the fallback says what happened. */
   }
   return fallback;
+}
+
+/**
+ * The source's workspace has invoicing switched off (403 MODULE_OFF). No key
+ * fixes that, and it works again the moment someone switches it back on, so
+ * the sync keeps trying instead of waiting for a new key. The source answers
+ * either { error: { code } } or { error, code }.
+ */
+function switchedOff(response: SourceResponse): InvoiceSourceError | null {
+  if (response.status !== 403) return null;
+  try {
+    const body = JSON.parse(response.body) as {
+      code?: unknown;
+      error?: unknown;
+    };
+    const code =
+      body?.code ?? (body?.error as { code?: unknown } | undefined)?.code;
+    if (code !== "MODULE_OFF") return null;
+  } catch {
+    return null;
+  }
+  return new InvoiceSourceError(
+    "switched_off",
+    sourceMessage(
+      response.body,
+      "Invoicing is switched off in the source workspace.",
+    ),
+  );
 }
 
 export type PushOutcome =
@@ -394,6 +426,8 @@ export function sourceClient(
   };
   const read = async <T>(path: string, schema: z.ZodType<T>, what: string) => {
     const response = await call("GET", path);
+    const off = switchedOff(response);
+    if (off) throw off;
     if (response.status === 401 || response.status === 403)
       throw new InvoiceSourceError(
         "auth",
@@ -512,6 +546,8 @@ export function sourceClient(
           external_payment_id: parse(paymentSchema, response.body, "a payment")
             .data.payment.id,
         };
+      const off = switchedOff(response);
+      if (off) throw off;
       if (response.status === 401)
         throw new InvoiceSourceError(
           "auth",
@@ -564,6 +600,8 @@ export function sourceClient(
         response.status === 404
       )
         return { outcome: "removed" };
+      const off = switchedOff(response);
+      if (off) throw off;
       if (response.status === 401)
         throw new InvoiceSourceError(
           "auth",
