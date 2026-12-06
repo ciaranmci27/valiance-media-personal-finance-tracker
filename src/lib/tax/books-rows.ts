@@ -81,6 +81,9 @@ export function booksWageBases(
 }
 
 function linkFromFigure(figure: BooksFigure, now: string): BooksLink {
+  if (figure.amount_cents === null) {
+    throw new Error(figure.reason ?? "The books have no amount for this figure");
+  }
   const link: BooksLink = {
     key: figure.key,
     actual: toEstimatorDollars(figure.amount_cents),

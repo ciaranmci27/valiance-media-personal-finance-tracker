@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { readRows } from "@/lib/supabase/read";
 import { ExpensesListContent } from "@/components/features/expenses/expenses-list-content";
 import { isDemoMode } from "@/lib/demo";
 import { demoExpenses, demoExpenseHistory } from "@/lib/demo/data";
@@ -10,7 +11,8 @@ export const metadata = {
 };
 
 export default async function ExpensesPage() {
-  if (!(await canAccess("expenses.read"))) return <AccessDenied area="Expenses" />;
+  if (!(await canAccess("expenses.read")))
+    return <AccessDenied area="Expenses" />;
   // Return demo data if in demo mode
   if (isDemoMode()) {
     return (
@@ -23,7 +25,7 @@ export default async function ExpensesPage() {
 
   const supabase = await createClient();
 
-  const [{ data: expenses }, { data: history }] = await Promise.all([
+  const [expensesRead, historyRead] = await Promise.all([
     supabase
       .from("expenses")
       .select("*")
@@ -39,8 +41,8 @@ export default async function ExpensesPage() {
 
   return (
     <ExpensesListContent
-      expenses={expenses || []}
-      history={history || []}
+      expenses={readRows("Expenses", expensesRead)}
+      history={readRows("Expense history", historyRead)}
     />
   );
 }

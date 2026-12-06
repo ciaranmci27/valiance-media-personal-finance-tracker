@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { readRows } from "@/lib/supabase/read";
 import { DashboardContent } from "@/components/features/dashboard/dashboard-content";
 import { isDemoMode } from "@/lib/demo";
 import { accountingClient } from "@/lib/accounting/server/access";
@@ -44,12 +45,12 @@ export default async function DashboardPage() {
   // Fetch all data in parallel
   const [
     booksAvailable,
-    { data: incomeEntries },
-    { data: incomeSources },
-    { data: incomeAmounts },
-    { data: expenses },
-    { data: expenseHistory },
-    { data: netWorthEntries },
+    incomeEntriesRead,
+    incomeSourcesRead,
+    incomeAmountsRead,
+    expensesRead,
+    expenseHistoryRead,
+    netWorthRead,
   ] = await Promise.all([
     booksProbe,
     supabase
@@ -84,14 +85,15 @@ export default async function DashboardPage() {
       .order("date", { ascending: false }), // Get all entries for full history
   ]);
 
+  // A failed read throws to the error boundary rather than showing as $0.
   return (
     <DashboardContent
-      incomeEntries={incomeEntries || []}
-      incomeSources={incomeSources || []}
-      incomeAmounts={incomeAmounts || []}
-      expenses={expenses || []}
-      expenseHistory={expenseHistory || []}
-      netWorthEntries={netWorthEntries || []}
+      incomeEntries={readRows("Income entries", incomeEntriesRead)}
+      incomeSources={readRows("Income sources", incomeSourcesRead)}
+      incomeAmounts={readRows("Income amounts", incomeAmountsRead)}
+      expenses={readRows("Expenses", expensesRead)}
+      expenseHistory={readRows("Expense history", expenseHistoryRead)}
+      netWorthEntries={readRows("Net worth", netWorthRead)}
       booksAvailable={booksAvailable}
     />
   );

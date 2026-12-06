@@ -409,7 +409,8 @@ export function DashboardContent({
           value={books.cash === null ? 0 : Number(books.cash) / 100}
           icon={<Landmark className="h-5 w-5" />}
           subtitle={books.cashLabel}
-          loading={books.cash === null && booksLoading}
+          loading={books.cash === null && !books.cashError}
+          unavailable={!!books.cashError}
         />
       </Stat>,
     );

@@ -18,6 +18,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { Select } from "@/components/ui/inputs/Select";
 import { Tooltip } from "@/components/ui/tooltip";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -455,19 +456,14 @@ export function ExpensesListContent({
         .update({ is_active: newStatus })
         .eq("id", id);
 
-      if (error) {
-        // Revert on error
-        setExpenses((prev) =>
-          prev.map((e) => (e.id === id ? { ...e, is_active: !newStatus } : e)),
-        );
-        console.error("Error toggling expense status:", error);
-      }
+      if (error) throw error;
     } catch (error) {
-      // Revert on error
+      // Revert and say so; a silent revert looks like the click did nothing.
       setExpenses((prev) =>
         prev.map((e) => (e.id === id ? { ...e, is_active: !newStatus } : e)),
       );
       console.error("Error toggling expense status:", error);
+      toast("error", "Could not update the expense. Try again.");
     } finally {
       setTogglingId(null);
     }

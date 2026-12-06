@@ -20,7 +20,11 @@ export interface BooksFigure {
   income_type?: IncomeType;
   term?: "short" | "long";
   jurisdiction?: "federal" | "state";
-  amount_cents: string;
+  /**
+   * Null whenever the figure is unavailable: a held-back figure has no
+   * trustworthy number, and a stand-in zero would read as a real one.
+   */
+  amount_cents: string | null;
   /** YYYY-MM-DD the amount covers. */
   through: string;
   document_id: string | null;
@@ -127,6 +131,7 @@ export function buildBooksFigures(input: BooksFiguresInput): BooksFigures {
     const cCorp = settings?.classification === "c_corp";
     const profitOk = inRange(source.adjusted_ordinary_cents);
     const negative = source.adjusted_ordinary_cents.startsWith("-");
+    const profitAvailable = !cCorp && !gate && profitOk;
     figures.push({
       key: "business_profit",
       group: "business",
@@ -135,10 +140,10 @@ export function buildBooksFigures(input: BooksFiguresInput): BooksFigures {
         ? "Loss so far. Basis limits are not applied."
         : "Ordinary income after tax treatment",
       kind: "income",
-      amount_cents: source.adjusted_ordinary_cents,
+      amount_cents: profitAvailable ? source.adjusted_ordinary_cents : null,
       through: source.through,
       document_id: null,
-      available: !cCorp && !gate && profitOk,
+      available: profitAvailable,
       reason: cCorp
         ? "Taxed at the company, not on your return"
         : (gate ?? (profitOk ? undefined : "Outside the estimator range")),
@@ -148,6 +153,7 @@ export function buildBooksFigures(input: BooksFiguresInput): BooksFigures {
       const cents = source.separately_stated[item.concept];
       if (!cents || isZero(cents)) continue;
       const ok = inRange(cents);
+      const available = !gate && ok;
       figures.push({
         key: item.concept,
         group: "investments",
@@ -156,10 +162,10 @@ export function buildBooksFigures(input: BooksFiguresInput): BooksFigures {
         kind: item.kind,
         income_type: item.income_type,
         term: item.term,
-        amount_cents: cents,
+        amount_cents: available ? cents : null,
         through: source.through,
         document_id: null,
-        available: !gate && ok,
+        available,
         reason: gate ?? (ok ? undefined : "Outside the estimator range"),
       });
     }
@@ -264,7 +270,7 @@ function employeeFigures(
       : `Gross pay from ${where}. Taxable wages were not reported.`,
     kind: "income",
     income_type: "w2",
-    amount_cents: wagesAmount ?? "0",
+    amount_cents: wagesOk ? wagesAmount : null,
     through,
     document_id: documentId,
     wage_bases_cents: wagesOk
@@ -280,7 +286,10 @@ function employeeFigures(
     reason: wagesOk ? undefined : missing("wages"),
   });
 
-  const federalOk = has(employee.federal_withheld_cents);
+  const federal = has(employee.federal_withheld_cents)
+    ? employee.federal_withheld_cents
+    : null;
+  const federalOk = federal !== null;
   out.push({
     key: `payroll:federal_withheld:${employee.key}`,
     group: "payroll",
@@ -288,14 +297,17 @@ function employeeFigures(
     detail: `Federal income tax withheld, from ${where}`,
     kind: "withholding",
     jurisdiction: "federal",
-    amount_cents: employee.federal_withheld_cents ?? "0",
+    amount_cents: federal,
     through,
     document_id: documentId,
     available: federalOk,
     reason: federalOk ? undefined : missing("federal income tax withheld"),
   });
 
-  const stateOk = has(employee.state_withheld_cents);
+  const stateWithheld = has(employee.state_withheld_cents)
+    ? employee.state_withheld_cents
+    : null;
+  const stateOk = stateWithheld !== null;
   out.push({
     key: `payroll:state_withheld:${employee.key}`,
     group: "payroll",
@@ -303,7 +315,7 @@ function employeeFigures(
     detail: `State income tax withheld, from ${where}. Assumes your home state.`,
     kind: "withholding",
     jurisdiction: "state",
-    amount_cents: employee.state_withheld_cents ?? "0",
+    amount_cents: stateWithheld,
     through,
     document_id: documentId,
     available: stateOk,

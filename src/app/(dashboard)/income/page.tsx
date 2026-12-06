@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { readRows } from "@/lib/supabase/read";
 import { IncomeListContent } from "@/components/features/income/income-list-content";
 import { isDemoMode } from "@/lib/demo";
 import {
@@ -28,11 +29,7 @@ export default async function IncomePage() {
 
   const supabase = await createClient();
 
-  const [
-    { data: entries },
-    { data: sources },
-    { data: amounts },
-  ] = await Promise.all([
+  const [entriesRead, sourcesRead, amountsRead] = await Promise.all([
     supabase
       .from("income_entries")
       .select("*")
@@ -43,16 +40,14 @@ export default async function IncomePage() {
       .select("*")
       .is("deleted_at", null)
       .order("name"),
-    supabase
-      .from("income_amounts")
-      .select("*"),
+    supabase.from("income_amounts").select("*"),
   ]);
 
   return (
     <IncomeListContent
-      entries={entries || []}
-      sources={sources || []}
-      amounts={amounts || []}
+      entries={readRows("Income entries", entriesRead)}
+      sources={readRows("Income sources", sourcesRead)}
+      amounts={readRows("Income amounts", amountsRead)}
     />
   );
 }

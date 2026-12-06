@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ReadFailed } from "@/components/ui/read-failed";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MaskedValue, useMaskedHover } from "@/components/ui/masked-value";
 import {
@@ -52,6 +53,15 @@ export interface DashboardBooks {
   recent: JournalEntry[] | null;
   /** The books refused or failed: leave the dashboard alone. */
   unavailable: boolean;
+  /** Why the twelve-month report failed, "" when it did not; retried by retryReport. */
+  reportError: string;
+  retryReport: () => unknown;
+  /** Why the balances behind cash failed, "" when they did not. */
+  cashError: string;
+  retryCash: () => unknown;
+  /** Why recent transactions (or the profiles that sort them) failed, "" when they did not. */
+  recentError: string;
+  retryRecent: () => unknown;
   /**
    * A first read has neither answered nor failed, so a books figure would be
    * a guess. Cached answers make this false on the very first render.
@@ -123,6 +133,8 @@ export function useDashboardBooks({
         .reduce((sum, b) => sum + BigInt(b.ending_cents), ZERO);
       return { cash: total, cashLabel: "Sample book balances" };
     }
+    if (!manageRead.data && manageRead.error)
+      return { cash: null, cashLabel: "Balances did not load" };
     if (!manageRead.data || (feedsRead.loading && !feedsRead.data))
       return { cash: null, cashLabel: "Loading balances" };
     const balances = accountBalances(
@@ -156,14 +168,21 @@ export function useDashboardBooks({
     workspace,
     demoData,
     manageRead.data,
+    manageRead.error,
     feedsRead.loading,
     feedsRead.data,
     profiles,
   ]);
 
+  // Real rows need the profiles to sort bank from category, so they wait for both.
   const recent: JournalEntry[] | null = demoData
     ? (demoData.entries ?? []).filter((e) => e.status === "posted").slice(0, 6)
-    : (recentRead.data?.entries.slice(0, 6) ?? (recentRead.error ? [] : null));
+    : manageRead.data
+      ? (recentRead.data?.entries.slice(0, 6) ?? null)
+      : null;
+  const failed = (read: { data?: unknown; error: string }) =>
+    live && read.data === undefined ? read.error : "";
+  const recentError = failed(recentRead) || failed(manageRead);
 
   return {
     month,
@@ -178,6 +197,12 @@ export function useDashboardBooks({
     profiles,
     recent,
     unavailable: live && Boolean(workspaceRead.error),
+    reportError: failed(reportRead),
+    retryReport: reportRead.reload,
+    cashError: failed(manageRead),
+    retryCash: manageRead.reload,
+    recentError,
+    retryRecent: () => Promise.all([recentRead.reload(), manageRead.reload()]),
     pending,
   };
 }
@@ -203,7 +228,9 @@ export function Panel({
           {right}
         </div>
       </CardHeader>
-      <CardContent className="flex flex-1 flex-col">{children(isRevealed)}</CardContent>
+      <CardContent className="flex flex-1 flex-col">
+        {children(isRevealed)}
+      </CardContent>
     </Card>
   );
 }
@@ -287,6 +314,12 @@ export function CashFlowCard({
             Sample books carry no monthly history. Real books chart income
             against expenses here.
           </p>
+        ) : books.reportError ? (
+          <ReadFailed
+            what="Cash flow"
+            error={books.reportError}
+            onRetry={books.retryReport}
+          />
         ) : books.reportLoading || !books.report ? (
           <div role="status" aria-label="Loading cash flow">
             <Skeleton className="h-[220px] w-full rounded-lg" />
@@ -367,7 +400,13 @@ export function BooksRecent({
       }
     >
       {() =>
-        recent === null ? (
+        books.recentError ? (
+          <ReadFailed
+            what="Recent transactions"
+            error={books.recentError}
+            onRetry={books.retryRecent}
+          />
+        ) : recent === null ? (
           <div
             role="status"
             aria-label="Loading transactions"

@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { SectionHeader } from "@/components/ui/section-header";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ReadFailed } from "@/components/ui/read-failed";
 import { MaskedValue, useMaskedHover } from "@/components/ui/masked-value";
 import { InstitutionLogo } from "@/components/ui/institution-logo";
 import {
@@ -117,6 +118,8 @@ function RangeToggle({
 }
 
 /** A card whose header carries a title plus an optional right slot, matching the dashboard. */
+const REPORT_FAILED = "The profit and loss report did not load";
+
 function PanelCard({
   title,
   right,
@@ -263,11 +266,17 @@ export function AccountingOverview({
   const feeds = feedsProp !== undefined ? feedsProp : (feedsRead.data ?? null);
   const drafts = demo
     ? (data.entries ?? []).filter((e) => !isTransactionReviewed(e)).slice(0, 5)
-    : (draftsRead.data?.entries ?? (draftsRead.error ? [] : null));
+    : (draftsRead.data?.entries ?? null);
   const recent = demo
     ? (data.entries ?? []).filter((e) => e.status === "posted").slice(0, 8)
-    : (recentRead.data?.entries ?? (recentRead.error ? [] : null));
+    : (recentRead.data?.entries ?? null);
   const close = closeRead.data ?? null;
+  // A failed read shows as failed: never as $0, an empty list or "All caught up".
+  const reportFailed = !report && !!reportRead.error;
+  const draftsFailed = drafts === null && !!draftsRead.error;
+  const recentFailed = recent === null && !!recentRead.error;
+  const closeFailed = !close && !!closeRead.error;
+  const unsettledFailed = !receivablesRead.data && !!receivablesRead.error;
   const intent = (view: AccountingView) => ({
     onPointerEnter: () => onIntent?.(view),
     onFocus: () => onIntent?.(view),
@@ -393,6 +402,44 @@ export function AccountingOverview({
     (b) => b.observed_balance_cents !== null,
   ).length;
   const locked = close?.period?.status === "locked";
+
+  // Paid invoices no deposit explains, or why they did not load; shown even when the review list failed.
+  const unsettledBlock = (
+    <>
+      {unsettledFailed && (
+        <div
+          role="alert"
+          className="mb-3 flex items-start gap-2 rounded-lg bg-warning/10 px-3 py-2.5 text-xs leading-relaxed"
+        >
+          <CircleAlert
+            size={14}
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-warning"
+          />
+          <p className="min-w-0 flex-1">
+            Paid invoices with no deposit did not load.{" "}
+            <button
+              type="button"
+              className="rounded font-medium text-teal-light hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => void receivablesRead.reload()}
+            >
+              Try again
+            </button>
+          </p>
+        </div>
+      )}
+      {receivablesRead.data && (
+        <UnsettledInvoices
+          view={receivablesRead.data}
+          demo={demo}
+          onSaved={async (command) => {
+            await onRefresh?.(command);
+            await receivablesRead.reload();
+          }}
+        />
+      )}
+    </>
+  );
 
   function categoryLabel(
     entry: JournalEntry,
@@ -530,6 +577,7 @@ export function AccountingOverview({
         <StatCard
           title="Cash in bank"
           value={metadataLoading ? 0 : Number(cash) / 100}
+          loading={metadataLoading}
           icon={<Landmark className="h-5 w-5" />}
           className="stagger-1"
           subtitle={
@@ -542,9 +590,13 @@ export function AccountingOverview({
           title="Income this month"
           value={cents(current?.income_cents)}
           previousValue={previous ? cents(previous.income_cents) : undefined}
+          loading={reportRead.loading}
+          unavailable={reportFailed}
           icon={<ArrowDownLeft className="h-5 w-5" />}
           className="stagger-2"
-          subtitle={monthLabel(`${thisMonth}-01`)}
+          subtitle={
+            reportFailed ? REPORT_FAILED : monthLabel(`${thisMonth}-01`)
+          }
         />
         <StatCard
           title="Expenses this month"
@@ -553,17 +605,25 @@ export function AccountingOverview({
             previous ? Math.abs(cents(previous.expense_cents)) : undefined
           }
           invertTrend
+          loading={reportRead.loading}
+          unavailable={reportFailed}
           icon={<ArrowUpRight className="h-5 w-5" />}
           className="stagger-3"
-          subtitle={monthLabel(`${thisMonth}-01`)}
+          subtitle={
+            reportFailed ? REPORT_FAILED : monthLabel(`${thisMonth}-01`)
+          }
         />
         <StatCard
           title="Net profit this month"
           value={cents(current?.net_cents)}
           previousValue={previous ? cents(previous.net_cents) : undefined}
+          loading={reportRead.loading}
+          unavailable={reportFailed}
           icon={<TrendingUp className="h-5 w-5" />}
           className="stagger-4"
-          subtitle={monthLabel(`${thisMonth}-01`)}
+          subtitle={
+            reportFailed ? REPORT_FAILED : monthLabel(`${thisMonth}-01`)
+          }
         />
         {accrualReady && (
           <StatCard
@@ -601,6 +661,12 @@ export function AccountingOverview({
               <div role="status" aria-label="Loading cash flow">
                 <Skeleton className="h-[220px] w-full rounded-lg" />
               </div>
+            ) : reportFailed ? (
+              <ReadFailed
+                what="Cash flow"
+                error={reportRead.error}
+                onRetry={reportRead.reload}
+              />
             ) : (
               <>
                 <CashFlowChart data={monthly} isRevealed={isRevealed} />
@@ -633,9 +699,20 @@ export function AccountingOverview({
           }
         >
           {() =>
-            drafts === null ? (
+            draftsFailed ? (
+              <>
+                {unsettledBlock}
+                <ReadFailed
+                  what="Transactions to review"
+                  error={draftsRead.error}
+                  onRetry={draftsRead.reload}
+                />
+              </>
+            ) : drafts === null ? (
               <RowSkeleton rows={4} />
-            ) : drafts.length === 0 && unsettledCount === 0 ? (
+            ) : drafts.length === 0 &&
+              unsettledCount === 0 &&
+              !unsettledFailed ? (
               <div className="flex h-full min-h-[180px] flex-col items-center justify-center text-center">
                 <CheckCircle2
                   size={26}
@@ -653,16 +730,7 @@ export function AccountingOverview({
               </div>
             ) : (
               <>
-                {receivablesRead.data && (
-                  <UnsettledInvoices
-                    view={receivablesRead.data}
-                    demo={demo}
-                    onSaved={async (command) => {
-                      await onRefresh?.(command);
-                      await receivablesRead.reload();
-                    }}
-                  />
-                )}
+                {unsettledBlock}
                 {drafts.length > 0 && (
                   <div className="-mx-2 space-y-0.5">
                     {drafts.map((e) => entryRow(e, true))}
@@ -703,7 +771,13 @@ export function AccountingOverview({
           }
         >
           {() =>
-            recent === null ? (
+            recentFailed ? (
+              <ReadFailed
+                what="Recent activity"
+                error={recentRead.error}
+                onRetry={recentRead.reload}
+              />
+            ) : recent === null ? (
               <RowSkeleton rows={6} />
             ) : recent.length === 0 ? (
               <p className="py-8 text-center text-sm text-muted-foreground">
@@ -731,6 +805,12 @@ export function AccountingOverview({
           {() =>
             closeRead.loading ? (
               <RowSkeleton rows={3} />
+            ) : closeFailed ? (
+              <ReadFailed
+                what="The month checklist"
+                error={closeRead.error}
+                onRetry={closeRead.reload}
+              />
             ) : (
               <div className="flex h-full flex-col">
                 <ul className="space-y-3 text-sm">

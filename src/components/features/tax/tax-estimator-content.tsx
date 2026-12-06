@@ -1107,6 +1107,8 @@ export function TaxEstimatorContent({
         if (abort.signal.aborted) return;
         const values: Record<string, number> = {};
         for (const figure of figures.figures) {
+          // Held back: no amount, so the row's own actual stands in.
+          if (figure.amount_cents === null) continue;
           try {
             values[figure.key] = toEstimatorDollars(figure.amount_cents);
           } catch {

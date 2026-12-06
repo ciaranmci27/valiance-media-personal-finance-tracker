@@ -101,6 +101,10 @@ function BooksFiguresDialog({
       return;
     }
     const abort = new AbortController();
+    // A new read drops the last one: if it fails, only the error and its
+    // Retry show, never stale figures, their date or a live Add button.
+    setData(null);
+    setTicked(new Set());
     setLoading(true);
     setError("");
     accountingReadJson<BooksFigures>(booksFiguresUrl(year), abort.signal)
@@ -268,9 +272,11 @@ function BooksFiguresDialog({
                         label={
                           <span className="flex items-center justify-between gap-3">
                             <span>{figure.label}</span>
-                            <span className="tabular-nums">
-                              {money(figure.amount_cents)}
-                            </span>
+                            {figure.amount_cents !== null && (
+                              <span className="tabular-nums">
+                                {money(figure.amount_cents)}
+                              </span>
+                            )}
                           </span>
                         }
                         description={description}

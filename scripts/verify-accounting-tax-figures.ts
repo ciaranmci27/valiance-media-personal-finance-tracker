@@ -186,6 +186,12 @@ const byKey = (figures: BooksFigure[], key: string) =>
     "the reason counts the accounts",
     /2 accounts/.test(byKey(out.figures, "business_profit")?.reason ?? ""),
   );
+  check(
+    "a held-back ledger figure carries no amount",
+    out.figures
+      .filter((f) => f.group !== "payroll")
+      .every((f) => f.amount_cents === null),
+  );
 }
 {
   const out = build(source({ year_settings: null }), null);
@@ -270,6 +276,12 @@ const byKey = (figures: BooksFigure[], key: string) =>
     "a null fact holds only that figure back",
     byKey(out.figures, "payroll:state_withheld:emp-1")?.available === false &&
       byKey(out.figures, "payroll:federal_withheld:emp-1")?.available === true,
+  );
+  check(
+    "a missing fact is no amount, never a zero",
+    byKey(out.figures, "payroll:state_withheld:emp-1")?.amount_cents === null &&
+      byKey(out.figures, "payroll:federal_withheld:emp-1")?.amount_cents ===
+        "39499",
   );
   check(
     "wages drop the state base when the register lacks it",
@@ -733,6 +745,7 @@ const all = build(source(), payroll()).figures;
         ? {
             ...f,
             available: false,
+            amount_cents: null,
             reason: "2 accounts still need a tax treatment",
           }
         : f,

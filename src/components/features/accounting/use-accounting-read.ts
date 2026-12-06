@@ -97,16 +97,19 @@ export function useAccountingRead<T>(
   });
 
   const [error, setError] = useState("");
+  // A failed read stops following writes until a read recovers, so a cache
+  // notice does not retry it in a loop. Shared with reload, which recovers it.
+  const failed = useRef(false);
   useEffect(() => {
     if (!stableQuery) return;
     const controller = new AbortController();
-    let failed = false;
+    failed.current = false;
     const go = (fresh = false) => {
       cache.read<T>(stableQuery, controller.signal, { fresh }).then(
         () => {
           if (controller.signal.aborted) return;
           // A recovered read follows writes again.
-          failed = false;
+          failed.current = false;
           setError("");
         },
         (e: unknown) => {
@@ -114,7 +117,7 @@ export function useAccountingRead<T>(
           // The cache abandoned the request after a write; its notice
           // starts the next read.
           if (e instanceof DOMException && e.name === "AbortError") return;
-          failed = true;
+          failed.current = true;
           setError(
             e instanceof Error ? e.message : "Unable to load accounting data.",
           );
@@ -124,7 +127,7 @@ export function useAccountingRead<T>(
     setError("");
     go();
     const unsubscribe = cache.subscribe(stableQuery, () => {
-      if (failed || cache.inflight(stableQuery)) return;
+      if (failed.current || cache.inflight(stableQuery)) return;
       const current = cache.entry(stableQuery);
       if (!current || current.stale) go();
     });
@@ -147,13 +150,23 @@ export function useAccountingRead<T>(
     };
   }, [cache, stableQuery, revalidateOnFocus]);
 
+  // Try again: shows as loading while it runs, and a recovered read follows
+  // writes again; a second failure shows its own message.
   const reload = useCallback(async () => {
     if (!stableQuery) return;
     cache.drop(stableQuery);
+    // Released at the start so a write's notice during the retry re-reads it.
+    failed.current = false;
+    setError("");
     try {
       await cache.read<T>(stableQuery, undefined, { fresh: true });
-    } catch {
-      /* The mounted read reports the failure. */
+      failed.current = false;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      failed.current = true;
+      setError(
+        e instanceof Error ? e.message : "Unable to load accounting data.",
+      );
     }
   }, [cache, stableQuery]);
 
