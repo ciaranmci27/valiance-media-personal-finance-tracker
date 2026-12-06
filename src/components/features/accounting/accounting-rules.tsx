@@ -2,7 +2,7 @@
 import { Disclosure } from "@/components/ui/disclosure";
 import { DateInput } from "@/components/ui/inputs/DateInput";
 import { NumberInput } from "@/components/ui/inputs/NumberInput";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Plus, ArrowRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,7 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import type { AccountingWorkspace } from "@/lib/accounting/contracts";
+import type { AccountingQuery } from "@/lib/accounting/read-cache";
 import { isOpenAccount } from "@/lib/accounting/account-close";
 import type { BooksMetadata } from "./types";
 import {
@@ -49,9 +50,16 @@ import {
 } from "./format";
 import { accountingGet, useAccountingCommand } from "./use-accounting-command";
 import { useAccountingRead } from "./use-accounting-read";
+import { useOptimisticDecisions } from "./use-optimistic-decisions";
 import { TableSkeleton } from "@/components/ui/skeleton";
 
 const PREVIEW_PAGE = 100;
+/** Turning a suggestion on or dismissing it changes the rules, their previews and the Manage count. */
+const touchesRules = (query: AccountingQuery) =>
+  query.view === "manage" ||
+  query.view === "rules" ||
+  query.view === "rules-preview";
+
 const linkClass =
   "rounded text-left transition-colors hover:text-teal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -61,12 +69,15 @@ export function AccountingRules({
   demo,
   onRefresh,
   onEntry,
+  onSuggestedCount,
 }: {
   data: AccountingWorkspace;
   manage: BooksMetadata;
   demo: boolean;
   onRefresh: () => Promise<void>;
   onEntry: (id: string) => void;
+  /** How many suggestions wait, as shown here, so a count elsewhere keeps up; null on leaving. */
+  onSuggestedCount?: (count: number | null) => void;
 }) {
   const rulesRead = useAccountingRead<RulesView>(
     { view: "rules" },
@@ -75,6 +86,11 @@ export function AccountingRules({
   // The demo books have no rules table; fixed rules show every state.
   const [demoRules] = useState(() => (demo ? getAccountingDemoRules() : null));
   const state = demoRules ?? rulesRead.data ?? null;
+  // Turning a suggestion on or dismissing it is instant: the card moves while the save runs.
+  const decisions = useOptimisticDecisions<AccountingRule>(touchesRules);
+  const rules = state ? decisions.apply(state.rules) : [];
+  /** Each turn-on in flight, so filling its drafts waits until the rule is on. */
+  const activations = useRef(new Map<string, Promise<boolean>>());
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const [error, setError] = useState(""),
     [notice, setNotice] = useState("");
@@ -132,7 +148,7 @@ export function AccountingRules({
       setLoading(false);
     }
   }
-  const currentRule = state?.rules.find((r) => r.id === ruleId),
+  const currentRule = rules.find((r) => r.id === ruleId),
     chosen = preview?.rows.filter((r) => selected.has(r.id)) ?? [];
   const totals = chosen.reduce(
     (v, r) => {
@@ -147,10 +163,13 @@ export function AccountingRules({
     data.accounts.find((a) => a.id === id)?.name ?? "Unknown account";
   const bankName = (id: string | null) =>
     id ? accountName(id) : "Any bank or card account";
-  const suggestions =
-    state?.rules.filter((r) => r.review_status === "suggested") ?? [];
-  const ownRules =
-    state?.rules.filter((r) => r.review_status !== "suggested") ?? [];
+  const suggestions = rules.filter((r) => r.review_status === "suggested");
+  const ownRules = rules.filter((r) => r.review_status !== "suggested");
+  const loaded = !!state;
+  useEffect(() => {
+    if (loaded) onSuggestedCount?.(suggestions.length);
+  }, [onSuggestedCount, loaded, suggestions.length]);
+  useEffect(() => () => onSuggestedCount?.(null), [onSuggestedCount]);
   // A suggestion is judged on everything it matches, not only the selected period.
   const evidenceRange = {
     from: manage.preferences?.history_start ?? "2000-01-01",
@@ -197,49 +216,50 @@ export function AccountingRules({
     };
   }
   /**
-   * Turning a suggestion on is the owner's approval. The books ask for a
-   * note and a fresh version; both are filled here, read just before.
+   * Turning a suggestion on is the owner's approval. It shows as on at once.
+   * The books check the rule's version the owner saw and their own revision,
+   * which every rule or contact save moves, so the revision is read just
+   * before this save, after any decision queued ahead of it. A refusal puts
+   * the card back.
    */
-  async function turnOn(r: AccountingRule) {
-    cmd.setError("");
-    let fresh: RulesView;
-    try {
-      fresh = await accountingGet<RulesView>({ view: "rules" });
-    } catch (e) {
-      cmd.setError(e instanceof Error ? e.message : "Unable to read the rule.");
-      return;
-    }
-    const current = fresh.rules.find((x) => x.id === r.id);
-    if (!current || current.review_status !== "suggested") {
-      cmd.setError("This suggestion changed. Close this and look again.");
-      return;
-    }
-    const ready = current.suggestion?.ready ?? 0;
-    if (
-      await cmd.execute({
+  function turnOn(r: AccountingRule) {
+    setTurningOn(null);
+    setError("");
+    // A preview on screen was matched against the rules before this decision.
+    invalidate();
+    const message = `"${r.name}" is on. ${ruleOutcomeSentence(r, ruleNames(r))}`;
+    setNotice(message);
+    const ready = r.suggestion?.ready ?? 0;
+    setFollowUp(ready > 0 ? { rule: r, count: ready } : null);
+    const saving = decisions
+      .decide([r], { review_status: "confirmed", enabled: true }, async () => ({
         type: "rule.activate",
-        id: current.id,
-        expected_version: current.version,
-        expected_revision: fresh.revision,
+        id: r.id,
+        expected_version: r.version,
+        expected_revision: (await accountingGet<RulesView>({ view: "rules" }))
+          .revision,
         reviewed: true,
         enabled: true,
-        reason: current.suggested_by_name
-          ? `Approved ${current.suggested_by_name}'s suggestion`
+        reason: r.suggested_by_name
+          ? `Approved ${r.suggested_by_name}'s suggestion`
           : "Approved the suggestion",
-      })
-    ) {
-      setTurningOn(null);
-      setNotice(
-        `"${current.name}" is on. ${ruleOutcomeSentence(current, ruleNames(current))}`,
-      );
-      setFollowUp(ready > 0 ? { rule: current, count: ready } : null);
-    }
+      }))
+      .then((failure) => {
+        activations.current.delete(r.id);
+        if (!failure) return true;
+        setNotice((shown) => (shown === message ? "" : shown));
+        setFollowUp((shown) => (shown?.rule.id === r.id ? null : shown));
+        setError(`"${r.name}" was not turned on: ${failure}`);
+        return false;
+      });
+    activations.current.set(r.id, saving);
   }
   /** After turning a rule on: fill the uncategorized drafts it matches, as Preview & apply would. */
   async function fillWaiting(r: AccountingRule) {
     setFilling(true);
     setError("");
     try {
+      if ((await activations.current.get(r.id)) === false) return;
       const p = await accountingGet<RulesPreview>({
         view: "rules-preview",
         ...evidenceRange,
@@ -278,9 +298,13 @@ export function AccountingRules({
       setFilling(false);
     }
   }
-  async function dismiss(r: AccountingRule) {
-    if (
-      await cmd.execute({
+  function dismiss(r: AccountingRule) {
+    setError("");
+    invalidate();
+    const message = `Suggestion "${r.name}" dismissed.`;
+    setNotice(message);
+    void decisions
+      .decide([r], null, {
         type: "rule.dismiss",
         id: r.id,
         expected_version: r.version,
@@ -288,8 +312,11 @@ export function AccountingRules({
           ? `Dismissed ${r.suggested_by_name}'s suggestion`
           : "Dismissed the suggestion",
       })
-    )
-      setNotice(`Suggestion "${r.name}" dismissed.`);
+      .then((failure) => {
+        if (!failure) return;
+        setNotice((shown) => (shown === message ? "" : shown));
+        setError(`"${r.name}" was not dismissed: ${failure}`);
+      });
   }
   const aliasStatus = (a: PayeeAlias) => (
     <Badge variant={a.enabled ? "success" : "default"} size="sm">
@@ -338,7 +365,7 @@ export function AccountingRules({
           New rule
         </Button>
       </div>
-      {(error || (cmd.error && !turningOn)) && (
+      {(error || cmd.error) && (
         <p
           role="alert"
           className="rounded-lg border border-error/30 bg-error/5 p-3 text-sm text-error"
@@ -419,7 +446,7 @@ export function AccountingRules({
                 setTurningOn(r);
               }}
               onEdit={() => setEditor(r)}
-              onDismiss={() => void dismiss(r)}
+              onDismiss={() => dismiss(r)}
             />
           ))}
         </section>
@@ -536,7 +563,7 @@ export function AccountingRules({
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={demo || cmd.busy}
+                  disabled={demo || cmd.busy || decisions.settling(r)}
                   onClick={() => setEditor(r)}
                 >
                   Edit
@@ -545,7 +572,7 @@ export function AccountingRules({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={demo || cmd.busy}
+                    disabled={demo || cmd.busy || decisions.settling(r)}
                     onClick={async () => {
                       if (
                         await cmd.execute({
@@ -613,10 +640,10 @@ export function AccountingRules({
             disabled={loading || cmd.busy}
             options={[
               { value: "", label: "All rules that are on" },
-              ...(state?.rules.map((r) => ({
+              ...rules.map((r) => ({
                 value: r.id,
                 label: `${r.name}${r.review_status === "suggested" ? " (suggested)" : !r.enabled ? " (paused)" : ""}`,
-              })) ?? []),
+              })),
             ]}
             onChange={(value) => {
               setRuleId(value);
@@ -939,7 +966,7 @@ export function AccountingRules({
         <Dialog
           open
           onOpenChange={(open) => {
-            if (!open && !cmd.busy) setTurningOn(null);
+            if (!open) setTurningOn(null);
           }}
         >
           <DialogContent className="max-w-md">
@@ -950,26 +977,11 @@ export function AccountingRules({
                 already in the books changes.
               </DialogDescription>
             </DialogHeader>
-            {cmd.error && (
-              <p role="alert" className="mt-3 text-sm text-error">
-                {cmd.error}
-              </p>
-            )}
             <div className="mt-5 flex justify-end gap-2">
-              <Button
-                variant="ghost"
-                disabled={cmd.busy}
-                onClick={() => setTurningOn(null)}
-              >
+              <Button variant="ghost" onClick={() => setTurningOn(null)}>
                 Cancel
               </Button>
-              <Button
-                loading={cmd.busy}
-                disabled={cmd.busy}
-                onClick={() => void turnOn(turningOn)}
-              >
-                Turn on
-              </Button>
+              <Button onClick={() => turnOn(turningOn)}>Turn on</Button>
             </div>
           </DialogContent>
         </Dialog>

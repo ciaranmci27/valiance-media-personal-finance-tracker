@@ -1,6 +1,7 @@
 "use client";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileSpreadsheet,
   FileText,
@@ -175,8 +176,40 @@ export function AccountingMore({
   }
   const cache = useAccountingCache();
   // Suggestions from an agent wait for the owner; the rail says how many.
-  const suggestedCount = suggestedContacts(manage.parties).length;
-  const ruleSuggestions = manage.rule_suggestions ?? 0;
+  // The open section's own count wins: it moves the moment the owner decides.
+  // After leaving, it holds until the books' metadata is read again, so a
+  // save still landing never makes the count jump back.
+  type LiveCount = { count: number; leftAt: BooksMetadata | null };
+  const [liveCounts, setLiveCounts] = useState<
+    Partial<Record<"payees" | "rules", LiveCount>>
+  >({});
+  const manageNow = useRef(manage);
+  useEffect(() => {
+    manageNow.current = manage;
+  });
+  const reporter = useCallback(
+    (section: "payees" | "rules") => (count: number | null) =>
+      setLiveCounts((previous) => {
+        const held = previous[section];
+        if (count !== null)
+          return { ...previous, [section]: { count, leftAt: null } };
+        return held
+          ? { ...previous, [section]: { ...held, leftAt: manageNow.current } }
+          : previous;
+      }),
+    [],
+  );
+  const reportContacts = useMemo(() => reporter("payees"), [reporter]);
+  const reportRules = useMemo(() => reporter("rules"), [reporter]);
+  const live = (section: "payees" | "rules") => {
+    const held = liveCounts[section];
+    return held && (held.leftAt === null || held.leftAt === manage)
+      ? held.count
+      : undefined;
+  };
+  const suggestedCount =
+    live("payees") ?? suggestedContacts(manage.parties).length;
+  const ruleSuggestions = live("rules") ?? manage.rule_suggestions ?? 0;
   const pending = (id: MoreSection) =>
     id === "payees" ? suggestedCount : id === "rules" ? ruleSuggestions : 0;
   const sectionName = (id: MoreSection) => {
@@ -319,6 +352,7 @@ export function AccountingMore({
               demo={demo}
               onRefresh={onRefresh}
               onEntry={onEntry}
+              onSuggestedCount={reportRules}
             />
           )}
           {section === "documents" && (
@@ -333,6 +367,7 @@ export function AccountingMore({
               focusId={params.get("contact")}
               onRefresh={onRefresh}
               onFilter={onFilter}
+              onSuggestedCount={reportContacts}
             />
           )}
         </div>

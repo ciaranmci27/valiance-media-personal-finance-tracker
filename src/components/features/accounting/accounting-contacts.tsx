@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { AccountingAccount } from "@/lib/accounting/contracts";
+import type { AccountingQuery } from "@/lib/accounting/read-cache";
 import { groupContacts, type ContactGroup } from "@/lib/accounting/contacts";
 import {
   CONTACT_ROLES,
@@ -37,6 +38,7 @@ import {
 import { PartyDialog, newParty } from "./accounting-party-form";
 import { enumLabel } from "./format";
 import { useAccountingCommand } from "./use-accounting-command";
+import { useOptimisticDecisions } from "./use-optimistic-decisions";
 
 /** Contacts an agent suggested that the owner has not approved yet. */
 export function suggestedContacts(parties: Party[]): Party[] {
@@ -44,6 +46,9 @@ export function suggestedContacts(parties: Party[]): Party[] {
     (p) => !p.is_archived && p.review_status === "suggested",
   );
 }
+
+/** Contacts live in the books' shared metadata; an approval changes only that read. */
+const touchesContacts = (query: AccountingQuery) => query.view === "manage";
 
 /** The owner's open or closed choice per contact group, kept in this browser only. */
 const GROUP_FOLDS_KEY = "vm-accounting-contact-groups";
@@ -80,6 +85,7 @@ export function AccountingContacts({
   focusId,
   onRefresh,
   onFilter,
+  onSuggestedCount,
 }: {
   parties: Party[];
   accounts: AccountingAccount[];
@@ -88,6 +94,8 @@ export function AccountingContacts({
   focusId?: string | null;
   onRefresh: () => Promise<void>;
   onFilter: (filter: Partial<RegisterFilter>) => void;
+  /** How many suggestions wait, as shown here, so a count elsewhere keeps up; null on leaving. */
+  onSuggestedCount?: (count: number | null) => void;
 }) {
   const [query, setQuery] = useState(
     () => parties.find((p) => p.id === focusId)?.name ?? "",
@@ -97,9 +105,17 @@ export function AccountingContacts({
   const [editing, setEditing] = useState<Party | null>(null);
   const [merging, setMerging] = useState<Party | null>(null);
   const command = useAccountingCommand(() => onRefresh());
-  const suggested = suggestedContacts(parties);
+  // Approving is instant: the contact reads approved while the save runs.
+  const decisions = useOptimisticDecisions<Party>(touchesContacts);
+  const [approveError, setApproveError] = useState("");
+  const shown = decisions.apply(parties);
+  const suggested = suggestedContacts(shown);
+  useEffect(() => {
+    onSuggestedCount?.(suggested.length);
+  }, [onSuggestedCount, suggested.length]);
+  useEffect(() => () => onSuggestedCount?.(null), [onSuggestedCount]);
   const search = query.trim().toLowerCase();
-  const rows = parties.filter(
+  const rows = shown.filter(
     (p) =>
       p.name.toLowerCase().includes(search) &&
       (!role || p.roles.includes(role)) &&
@@ -170,6 +186,8 @@ export function AccountingContacts({
 
   function contactRow(p: Party) {
     const pending = !p.is_archived && p.review_status === "suggested";
+    // A just-approved contact waits for its fresh copy before another save.
+    const settling = decisions.settling(p);
     return (
       <div
         key={p.id}
@@ -208,7 +226,7 @@ export function AccountingContacts({
             <Button
               variant="secondary"
               size="sm"
-              disabled={demo || command.busy}
+              disabled={demo}
               aria-label={`Approve ${p.name}`}
               onClick={() => void approve([p])}
             >
@@ -231,20 +249,22 @@ export function AccountingContacts({
                 {
                   label: "Edit",
                   icon: <Pencil size={14} aria-hidden="true" />,
+                  disabled: settling,
                   onSelect: () => setEditing(p),
                 },
                 {
                   label: "Merge into...",
                   icon: <Merge size={14} aria-hidden="true" />,
-                  disabled: parties.every(
-                    (o) => o.id === p.id || o.is_archived,
-                  ),
+                  disabled:
+                    settling ||
+                    shown.every((o) => o.id === p.id || o.is_archived),
                   onSelect: () => setMerging(p),
                 },
                 p.is_archived
                   ? {
                       label: "Restore",
                       icon: <RotateCcw size={14} aria-hidden="true" />,
+                      disabled: settling,
                       separator: true,
                       onSelect: () =>
                         void command.execute(
@@ -254,6 +274,7 @@ export function AccountingContacts({
                   : {
                       label: "Archive",
                       icon: <Archive size={14} aria-hidden="true" />,
+                      disabled: settling,
                       separator: true,
                       onSelect: () =>
                         void command.execute(
@@ -269,12 +290,25 @@ export function AccountingContacts({
   }
 
   async function approve(list: Party[]) {
-    await command.execute({
-      type: "party.approve",
-      id: crypto.randomUUID(),
-      ids: list.map((p) => p.id),
-      expected_versions: Object.fromEntries(list.map((p) => [p.id, p.version])),
-    });
+    setApproveError("");
+    const failure = await decisions.decide(
+      list,
+      { review_status: "confirmed" },
+      {
+        type: "party.approve",
+        id: crypto.randomUUID(),
+        ids: list.map((p) => p.id),
+        expected_versions: Object.fromEntries(
+          list.map((p) => [p.id, p.version]),
+        ),
+      },
+    );
+    if (failure)
+      setApproveError(
+        list.length === 1
+          ? `${list[0].name} was not approved: ${failure}`
+          : `The contacts were not approved: ${failure}`,
+      );
   }
 
   return (
@@ -294,9 +328,9 @@ export function AccountingContacts({
           </Button>
         }
       />
-      {command.error && (
+      {(approveError || command.error) && (
         <p role="alert" className="text-sm text-error">
-          {command.error}
+          {approveError || command.error}
         </p>
       )}
       <div className="glass-card overflow-hidden rounded-xl">
@@ -335,7 +369,7 @@ export function AccountingContacts({
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={demo || command.busy}
+                disabled={demo}
                 onClick={() => void approve(suggested)}
               >
                 <Check size={15} aria-hidden="true" />
@@ -405,7 +439,7 @@ export function AccountingContacts({
       />
       <MergeDialog
         from={merging}
-        parties={parties}
+        parties={shown.filter((p) => !decisions.settling(p))}
         onClose={() => setMerging(null)}
         onMerged={async () => {
           await onRefresh();
