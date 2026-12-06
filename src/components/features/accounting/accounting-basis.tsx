@@ -52,7 +52,7 @@ export function AccrualNotes({ data }: { data: ReportData | null }) {
   if (q.paid_at_source_unlinked.count > 0)
     notes.push({
       tone: "warning",
-      text: `${q.paid_at_source_unlinked.count} invoice${q.paid_at_source_unlinked.count === 1 ? " is" : "s are"} paid in your invoicing app but not linked to a deposit here, so ${money(q.paid_at_source_unlinked.cents)} still shows as owed.`,
+      text: `${q.paid_at_source_unlinked.count} invoice${q.paid_at_source_unlinked.count === 1 ? " is" : "s are"} paid in your invoicing app but not linked to a deposit here, so ${money(q.paid_at_source_unlinked.cents)} still shows as owed. The Overview's Needs review card settles ${q.paid_at_source_unlinked.count === 1 ? "it" : "them"} once a week has passed.`,
     });
   if (q.unmapped_line_types.length > 0)
     notes.push({

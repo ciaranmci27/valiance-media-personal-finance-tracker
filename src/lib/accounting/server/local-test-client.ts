@@ -26,6 +26,7 @@ const allowed = new Map<string, readonly string[]>([
   ["transactions", ["filter", "page"]],
   ["entry_detail", ["entry"]],
   ["entry_history", ["entry"]],
+  ["receivables", ["view"]],
   ["documents", ["filter"]],
   ["prior_treatment", ["descriptor_key", "bank_account_id", "max_rows"]],
   ["rules_preview", ["filter"]],

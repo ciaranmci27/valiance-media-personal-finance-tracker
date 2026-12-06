@@ -3269,7 +3269,7 @@ CREATE TABLE accounting.invoice_payments (
   CONSTRAINT "invoice_payments_invoice_id_not_null" NOT NULL invoice_id,
   CONSTRAINT "invoice_payments_last_error_check" CHECK ((length(last_error) <= 1000)),
   CONSTRAINT "invoice_payments_last_error_not_null" NOT NULL last_error,
-  CONSTRAINT "invoice_payments_matched_by_check" CHECK ((matched_by = ANY (ARRAY['rule'::text, 'owner'::text]))),
+  CONSTRAINT "invoice_payments_matched_by_check" CHECK ((matched_by = ANY (ARRAY['rule'::text, 'owner'::text, 'settle'::text]))),
   CONSTRAINT "invoice_payments_matched_by_not_null" NOT NULL matched_by,
   CONSTRAINT "invoice_payments_pkey" PRIMARY KEY (id),
   CONSTRAINT "invoice_payments_removed_check" CHECK ((((sync_state <> ALL (ARRAY['removing'::text, 'removed'::text])) OR (removed_at IS NOT NULL)) AND ((removed_at IS NULL) OR (length(btrim(removed_reason)) > 0)))),
@@ -3853,6 +3853,13 @@ BEGIN
    'Agents suggested them; the owner reviews and switches them on, or dismisses them, on the Rules screen.',
    to_jsonb(min(r.created_at)),NULL::numeric,'/accounting?view=manage&section=rules'
   FROM accounting.rules r WHERE r.review_status='suggested' HAVING count(*)>0
+  UNION ALL
+  -- Invoices the invoicing app shows paid that no deposit explains: paid to the owner personally, short paid, or a deposit not linked yet.
+  SELECT 'invoice_paid_unexplained','info','all',
+   count(*)||CASE WHEN count(*)=1 THEN ' paid invoice has' ELSE ' paid invoices have' END||' no deposit in the books',
+   accounting.usd_text(sum(u.outstanding_cents))||' the invoicing app shows paid is not explained yet. The Overview offers to link the deposit or record it as paid to the owner personally.',
+   to_jsonb(min(u.paid_date)),sum(u.outstanding_cents)::numeric,'/accounting'
+  FROM accounting.unsettled_invoices() u HAVING count(*)>0
   UNION ALL
   SELECT 'uncategorized','info','all',
    count(DISTINCT u.id)||CASE WHEN count(DISTINCT u.id)=1 THEN ' transaction is' ELSE ' transactions are' END||' still uncategorized',
@@ -5246,6 +5253,86 @@ BEGIN
 END $function$
 ;
 
+CREATE OR REPLACE FUNCTION accounting.first_open_day(d date)
+ RETURNS date
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+ -- The day itself when its month and every later one are open, else the first day after the last locked month.
+ SELECT greatest(d,coalesce((SELECT (max(p.month)+interval '1 month')::date FROM accounting.periods p WHERE p.status='locked'),d))
+$function$
+;
+
+CREATE OR REPLACE FUNCTION accounting.owner_draw_account()
+ RETURNS uuid
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+ -- Where money the owner took personally lands: the distributions role, else the books' only owner equity account that is not contributions.
+ SELECT coalesce((SELECT a.id FROM accounting.accounts a WHERE a.system_purpose='distributions' AND NOT a.is_archived),
+  (SELECT min(a.id::text)::uuid FROM accounting.accounts a WHERE a.type='equity' AND a.subtype='owner_equity' AND NOT a.is_archived AND coalesce(a.system_purpose,'')<>'contributions' HAVING count(*)=1))
+$function$
+;
+
+CREATE OR REPLACE FUNCTION accounting.invoice_adjustments_account()
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+DECLARE found_id uuid;
+BEGIN
+ -- Short payments written off land here: an income contra account, created the first time one is needed.
+ SELECT id INTO found_id FROM accounting.accounts WHERE system_purpose='invoice_adjustments';
+ IF found_id IS NULL THEN
+  INSERT INTO accounting.accounts(name,type,subtype,is_contra,system_purpose) VALUES('Invoice adjustments','income','revenue',true,'invoice_adjustments') RETURNING id INTO found_id;
+ END IF;
+ RETURN found_id;
+END $function$
+;
+
+CREATE OR REPLACE FUNCTION accounting.invoice_revenue_split(invoice uuid, amount bigint)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+DECLARE total bigint; g record; result jsonb:='[]'; given bigint:=0; share bigint;
+BEGIN
+ -- The credit lines that book part of an invoice: its mapped accounts in proportion to its lines, the largest taking the rounding, summing exactly.
+ SELECT i.total_cents INTO total FROM accounting.invoices i WHERE i.id=invoice;
+ IF coalesce(total,0)<=0 OR amount<=0 OR NOT EXISTS(SELECT 1 FROM accounting.invoices i CROSS JOIN LATERAL jsonb_array_elements(i.lines) l WHERE i.id=invoice)
+  OR EXISTS(SELECT 1 FROM accounting.invoices i JOIN accounting.invoice_sources s ON s.id=i.source_id CROSS JOIN LATERAL jsonb_array_elements(i.lines) l WHERE i.id=invoice AND NOT s.account_map ? (l->>'type'))
+ THEN RAISE EXCEPTION 'ACCT_SETTLE_UNMAPPED'; END IF;
+ FOR g IN SELECT x.account_id,x.cents,row_number() OVER (ORDER BY x.cents,x.account_id) n,count(*) OVER () k FROM (
+   SELECT (s.account_map->>(l->>'type'))::uuid account_id,sum((l->>'amount_cents')::bigint) cents
+   FROM accounting.invoices i JOIN accounting.invoice_sources s ON s.id=i.source_id CROSS JOIN LATERAL jsonb_array_elements(i.lines) l
+   WHERE i.id=invoice GROUP BY 1) x WHERE x.cents<>0 ORDER BY x.cents,x.account_id LOOP
+  share:=CASE WHEN g.n=g.k THEN amount-given ELSE round(amount::numeric*g.cents/total)::bigint END;
+  given:=given+share;
+  IF share<>0 THEN result:=result||jsonb_build_array(jsonb_build_object('account_id',g.account_id,'amount_cents',(-share)::text,'memo','')); END IF;
+ END LOOP;
+ RETURN result;
+END $function$
+;
+
+CREATE OR REPLACE FUNCTION accounting.unsettled_invoices()
+ RETURNS TABLE(invoice_id uuid, party_id uuid, paid_date date, outstanding_cents bigint, linked_cents bigint)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+ -- Invoices the source shows paid in full a week ago or more, issued since the accrual start, that the books' links do not fully explain.
+ SELECT o.invoice_id,o.party_id,pd.paid,o.outstanding_cents,i.total_cents-o.outstanding_cents
+ FROM accounting.open_invoices() o JOIN accounting.invoices i ON i.id=o.invoice_id
+ CROSS JOIN LATERAL (SELECT max((pay->>'paid_date')::date) paid,coalesce(sum((pay->>'amount_cents')::bigint),0) cents FROM jsonb_array_elements(i.payments) pay) pd
+ WHERE i.status='paid' AND pd.cents>=i.total_cents AND i.issue_date>=(SELECT s.accrual_start FROM accounting.settings s WHERE s.id=1)
+  AND pd.paid<=(now() AT TIME ZONE coalesce((SELECT p.books_timezone FROM public.business_profile p WHERE p.id=1),'America/Phoenix'))::date-7
+$function$
+;
+
 CREATE OR REPLACE FUNCTION accounting.invoice_command(c jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -5257,6 +5344,7 @@ DECLARE t text:=c->>'type'; key uuid:=coalesce((c->>'id')::uuid,gen_random_uuid(
  v integer; source accounting.invoice_sources; link accounting.invoice_payments; dep record; x jsonb; n integer:=0;
  base text; accounts jsonb; outstanding bigint; total bigint:=0; capacity bigint; candidate jsonb; linked jsonb:='[]'; from_date date; to_date date; books_today date;
  new_account_map jsonb; new_party_map jsonb;
+ inv accounting.invoices; settled accounting.journal_entries; party uuid; paid_on date; book_on date; debit_account uuid; memo_text text; settle_entry uuid; settle_link uuid; allowance bigint; undo_reason text;
 BEGIN
  -- Connections and links are the owner's: an API key's drafts-only path never reaches them.
  IF current_setting('accounting.actor_kind',true)='api' THEN RAISE EXCEPTION 'ACCT_FORBIDDEN'; END IF;
@@ -5278,7 +5366,7 @@ BEGIN
     SELECT 1 FROM jsonb_each(c->'account_map') m LEFT JOIN accounting.accounts a ON a.id::text=lower(m.value#>>'{}')
     WHERE m.key NOT IN ('hourly','fixed','recurring','reimbursement','tax') OR jsonb_typeof(m.value) IS DISTINCT FROM 'string' OR a.id IS NULL OR a.is_archived
      OR NOT ((m.key<>'tax' AND a.type='income') OR (m.key='reimbursement' AND a.type='expense') OR (m.key='tax' AND a.type='liability'))
-     OR coalesce(a.system_purpose,'') IN ('uncategorized_income','uncategorized_expense','accounts_receivable','unbilled_revenue','deferred_revenue')) THEN RAISE EXCEPTION 'ACCT_INVALID_ACCOUNT_MAP'; END IF;
+     OR coalesce(a.system_purpose,'') IN ('uncategorized_income','uncategorized_expense','accounts_receivable','unbilled_revenue','deferred_revenue','invoice_adjustments')) THEN RAISE EXCEPTION 'ACCT_INVALID_ACCOUNT_MAP'; END IF;
    SELECT coalesce(jsonb_object_agg(m.key,lower(m.value#>>'{}')),'{}') INTO new_account_map FROM jsonb_each(c->'account_map') m;
   END IF;
   -- A source project belongs to one client contact.
@@ -5337,6 +5425,8 @@ BEGIN
   IF actor IS NULL THEN RAISE EXCEPTION 'ACCT_FORBIDDEN'; END IF;
   SELECT * INTO link FROM accounting.invoice_payments WHERE id=key;
   IF NOT FOUND OR link.removed_at IS NOT NULL THEN RAISE EXCEPTION 'ACCT_NOT_FOUND'; END IF;
+  -- A settlement's link goes with the entry it made: undoing it reverses both.
+  IF link.matched_by='settle' THEN RAISE EXCEPTION 'ACCT_SETTLE_UNDO_REQUIRED'; END IF;
   IF (c->>'expected_version')::integer IS DISTINCT FROM link.version THEN RAISE EXCEPTION 'ACCT_STALE_VERSION'; END IF;
   IF btrim(coalesce(c->>'reason',''))='' THEN RAISE EXCEPTION 'ACCT_REASON_REQUIRED'; END IF;
   PERFORM accounting.require_open((SELECT e.entry_date FROM accounting.journal_entries e WHERE e.id=link.entry_id));
@@ -5345,6 +5435,79 @@ BEGIN
    sync_state=CASE WHEN external_payment_id IS NULL AND sync_state<>'synced' THEN 'removed' ELSE 'removing' END,attempts=0,next_attempt_at=NULL,last_error=''
   WHERE id=key RETURNING version INTO v;
   RETURN jsonb_build_object('id',key,'version',v);
+ ELSIF t='invoice.settle' THEN
+  -- An invoice the source shows paid in full that no deposit explains: paid to the owner personally (income, drawn straight to owner
+  -- equity) or a deposit a little short (linked, the rest written off). The books make one posted entry and link it themselves; the
+  -- source already shows the invoice paid, so the link is never pushed.
+  IF actor IS NULL THEN RAISE EXCEPTION 'ACCT_FORBIDDEN'; END IF;
+  IF coalesce(c->>'mode','') NOT IN ('owner','shortfall') OR coalesce(c->>'invoice_id','') !~ '^[0-9a-fA-F-]{36}$' THEN RAISE EXCEPTION 'ACCT_INVALID_COMMAND'; END IF;
+  SELECT i.* INTO inv FROM accounting.invoices i JOIN accounting.invoice_sources s ON s.id=i.source_id WHERE i.id=(c->>'invoice_id')::uuid AND i.removed_at IS NULL AND s.status<>'disconnected';
+  IF inv.id IS NULL THEN RAISE EXCEPTION 'ACCT_NOT_FOUND'; END IF;
+  IF c ? 'expected_version' AND (c->>'expected_version')::integer IS DISTINCT FROM inv.version THEN RAISE EXCEPTION 'ACCT_STALE_VERSION'; END IF;
+  -- Anything short of paid in full at the source is corrected there, and the next sync brings it back.
+  IF inv.status<>'paid' OR (SELECT coalesce(sum((pay->>'amount_cents')::bigint),0) FROM jsonb_array_elements(inv.payments) pay)<inv.total_cents THEN RAISE EXCEPTION 'ACCT_SETTLE_NOT_PAID'; END IF;
+  party:=(SELECT CASE WHEN s.party_map->>inv.project_ref ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (s.party_map->>inv.project_ref)::uuid END FROM accounting.invoice_sources s WHERE s.id=inv.source_id);
+  -- A short deposit is linked for the room it has left first, exactly as the owner would link it by hand.
+  IF c->>'mode'='shortfall' AND c ? 'entry_id' THEN
+   SELECT o.outstanding_cents INTO outstanding FROM accounting.open_invoices() o WHERE o.invoice_id=inv.id;
+   IF outstanding IS NULL THEN RAISE EXCEPTION 'ACCT_SETTLE_NOTHING_OWED'; END IF;
+   capacity:=coalesce((SELECT -sum(l.amount_cents) FROM accounting.journal_lines l JOIN accounting.accounts a ON a.id=l.account_id WHERE l.entry_id=(c->>'entry_id')::uuid AND a.subtype NOT IN ('bank','cash','card') AND l.amount_cents<0),0)
+    -coalesce((SELECT sum(p.amount_cents) FROM accounting.live_invoice_payments() p WHERE p.entry_id=(c->>'entry_id')::uuid),0);
+   IF capacity<=0 THEN RAISE EXCEPTION 'ACCT_LINK_EXCEEDS_DEPOSIT'; END IF;
+   linked:=accounting.invoice_command(jsonb_build_object('type','invoice.link','id',md5(key::text||':deposit')::uuid,'entry_id',c->>'entry_id',
+    'allocations',jsonb_build_array(jsonb_build_object('invoice_id',inv.id,'amount_cents',least(capacity,outstanding)::text))))->'links';
+  END IF;
+  SELECT o.outstanding_cents INTO outstanding FROM accounting.open_invoices() o WHERE o.invoice_id=inv.id;
+  IF outstanding IS NULL THEN
+   IF jsonb_array_length(linked)>0 THEN RETURN jsonb_build_object('id',key,'links',linked); END IF;
+   RAISE EXCEPTION 'ACCT_SETTLE_NOTHING_OWED';
+  END IF;
+  IF EXISTS(SELECT 1 FROM accounting.live_invoice_payments() p JOIN accounting.invoice_payments q ON q.id=p.id WHERE p.invoice_id=inv.id AND q.matched_by='settle') THEN RAISE EXCEPTION 'ACCT_SETTLE_EXISTS'; END IF;
+  IF c->>'mode'='owner' THEN
+   IF c ? 'account_id' THEN
+    SELECT a.id INTO debit_account FROM accounting.accounts a WHERE a.id::text=lower(c->>'account_id') AND a.type='equity' AND a.subtype='owner_equity' AND NOT a.is_archived;
+    IF debit_account IS NULL THEN RAISE EXCEPTION 'ACCT_OWNER_ACCOUNT_INVALID'; END IF;
+   ELSE
+    debit_account:=accounting.owner_draw_account();
+    IF debit_account IS NULL THEN RAISE EXCEPTION 'ACCT_OWNER_ACCOUNT_REQUIRED'; END IF;
+   END IF;
+   paid_on:=(SELECT max((pay->>'paid_date')::date) FROM jsonb_array_elements(inv.payments) pay);
+   memo_text:=coalesce(nullif(inv.number,''),'Invoice')||' paid to the owner personally';
+  ELSE
+   -- A write-off finishes a payment the books hold, never stands in for one, and stays within the smaller of $5 or 1% of the invoice.
+   SELECT max(je.entry_date) INTO paid_on FROM accounting.live_invoice_payments() p JOIN accounting.journal_entries je ON je.id=p.entry_id WHERE p.invoice_id=inv.id;
+   IF paid_on IS NULL THEN RAISE EXCEPTION 'ACCT_SETTLE_DEPOSIT_REQUIRED'; END IF;
+   allowance:=least(500,inv.total_cents/100);
+   IF outstanding>allowance THEN RAISE EXCEPTION 'ACCT_SETTLE_OVER_CAP'; END IF;
+   debit_account:=accounting.invoice_adjustments_account();
+   memo_text:=coalesce(nullif(inv.number,''),'Invoice')||' short paid by '||accounting.usd_text(outstanding)||', written off';
+  END IF;
+  -- Dated when the money moved; a payment in a locked month is booked on the first open day, its real date in the memo.
+  book_on:=accounting.first_open_day(paid_on);
+  IF book_on<>paid_on THEN memo_text:=memo_text||' on '||to_char(paid_on,'Mon FMDD, YYYY'); END IF;
+  settle_entry:=md5(key::text||':entry')::uuid;
+  v:=(accounting.ledger_command(jsonb_build_object('type','draft.save','id',settle_entry,'expected_version',0,'entry_date',book_on,'memo',memo_text,
+   'origin','internal','kind','income','payee_id',party,
+   'lines',jsonb_build_array(jsonb_build_object('account_id',debit_account,'amount_cents',outstanding::text,'memo',''))||accounting.invoice_revenue_split(inv.id,outstanding)))->>'version')::integer;
+  PERFORM accounting.ledger_command(jsonb_build_object('type','entry.post','id',settle_entry,'expected_version',v));
+  settle_link:=md5(key::text||':settle')::uuid;
+  INSERT INTO accounting.invoice_payments(id,invoice_id,entry_id,amount_cents,matched_by,sync_state,created_by) VALUES(settle_link,inv.id,settle_entry,outstanding,'settle','synced',actor);
+  RETURN jsonb_build_object('id',key,'entry_id',settle_entry,'link_id',settle_link,'amount_cents',outstanding::text,'links',linked);
+ ELSIF t='invoice.unsettle' THEN
+  IF actor IS NULL THEN RAISE EXCEPTION 'ACCT_FORBIDDEN'; END IF;
+  SELECT * INTO link FROM accounting.invoice_payments WHERE id=key;
+  IF NOT FOUND OR link.matched_by<>'settle' OR link.removed_at IS NOT NULL THEN RAISE EXCEPTION 'ACCT_NOT_FOUND'; END IF;
+  IF (c->>'expected_version')::integer IS DISTINCT FROM link.version THEN RAISE EXCEPTION 'ACCT_STALE_VERSION'; END IF;
+  undo_reason:=coalesce(nullif(btrim(c->>'reason'),''),'Settlement undone');
+  SELECT * INTO settled FROM accounting.journal_entries WHERE id=link.entry_id;
+  -- The entry the settlement made is reversed, on its own day when that month is open, and every link on it ends with it.
+  IF settled.status='posted' AND NOT EXISTS(SELECT 1 FROM accounting.journal_entries r WHERE r.reverses_entry_id=settled.id) THEN
+   PERFORM accounting.ledger_command(jsonb_build_object('type','entry.reverse','id',settled.id,'expected_version',settled.version,'reversal_date',accounting.first_open_day(settled.entry_date),'reason',undo_reason));
+  END IF;
+  UPDATE accounting.invoice_payments SET removed_at=now(),removed_reason=undo_reason,sync_state='removed',attempts=0,next_attempt_at=NULL,last_error=''
+  WHERE entry_id=settled.id AND removed_at IS NULL;
+  SELECT version INTO v FROM accounting.invoice_payments WHERE id=key;
+  RETURN jsonb_build_object('id',key,'version',v,'entry_id',settled.id);
  ELSIF t='invoice.retry' THEN
   IF actor IS NULL THEN RAISE EXCEPTION 'ACCT_FORBIDDEN'; END IF;
   SELECT * INTO link FROM accounting.invoice_payments WHERE id=key;
@@ -5464,9 +5627,10 @@ AS $function$
 DECLARE retired integer;
 BEGIN
  -- A link whose deposit was discarded or reversed, or whose invoice is gone or voided at the source, ends; the source is told when it holds a payment for it.
+ -- A settlement's link was never pushed, so it simply ends.
  UPDATE accounting.invoice_payments p SET removed_at=now(),attempts=0,next_attempt_at=NULL,last_error='',
   removed_reason=CASE WHEN i.removed_at IS NOT NULL THEN 'Invoice removed at the source' WHEN i.status='void' THEN 'Invoice voided at the source' ELSE 'Deposit discarded or reversed' END,
-  sync_state=CASE WHEN p.external_payment_id IS NULL AND p.sync_state<>'synced' THEN 'removed' ELSE 'removing' END
+  sync_state=CASE WHEN p.external_payment_id IS NULL AND (p.sync_state<>'synced' OR p.matched_by='settle') THEN 'removed' ELSE 'removing' END
  FROM accounting.invoices i WHERE i.id=p.invoice_id AND i.source_id=source AND p.removed_at IS NULL AND NOT accounting.invoice_payment_live(p.id);
  GET DIAGNOSTICS retired=ROW_COUNT;
  RETURN retired;
@@ -5794,6 +5958,8 @@ BEGIN
    IF EXISTS(SELECT 1 FROM accounting.journal_entries WHERE reverses_entry_id=k) THEN RAISE EXCEPTION 'ACCT_ALREADY_REVERSED'; END IF;
    original_date:=coalesce(c->>'reversal_date',c->>'entry_date')::date;
    IF original_date IS NULL OR original_date<e.entry_date OR btrim(coalesce(c->>'reason',''))='' THEN RAISE EXCEPTION 'ACCT_INVALID_REVERSAL_DATE_OR_REASON'; END IF;
+   -- An entry that settled an invoice is undone with its link, never edited: an edited copy would carry the income unlinked.
+   IF t='entry.correct' AND EXISTS(SELECT 1 FROM accounting.invoice_payments p WHERE p.entry_id=e.id AND p.matched_by='settle' AND p.removed_at IS NULL) THEN RAISE EXCEPTION 'ACCT_SETTLE_UNDO_REQUIRED'; END IF;
    IF t='entry.correct' AND (e.register_id IS NOT NULL OR e.transfer_group_id IS NOT NULL
     OR EXISTS(SELECT 1 FROM accounting.payroll_runs p WHERE p.entry_id=e.id AND p.status='posted')
     OR EXISTS(SELECT 1 FROM accounting.journal_lines l WHERE l.entry_id=e.id AND EXISTS(SELECT 1 FROM accounting.reconciliation_items ri WHERE ri.journal_line_id=l.id)))
@@ -6055,6 +6221,26 @@ GRANT EXECUTE ON FUNCTION accounting.invoice_guard() TO "postgres";
 REVOKE ALL ON FUNCTION accounting.invoice_payment_live(uuid) FROM PUBLIC, anon, authenticated, service_role;
 
 GRANT EXECUTE ON FUNCTION accounting.invoice_payment_live(uuid) TO "postgres";
+
+REVOKE ALL ON FUNCTION accounting.first_open_day(date) FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION accounting.first_open_day(date) TO "postgres";
+
+REVOKE ALL ON FUNCTION accounting.owner_draw_account() FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION accounting.owner_draw_account() TO "postgres";
+
+REVOKE ALL ON FUNCTION accounting.invoice_adjustments_account() FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION accounting.invoice_adjustments_account() TO "postgres";
+
+REVOKE ALL ON FUNCTION accounting.invoice_revenue_split(uuid, bigint) FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION accounting.invoice_revenue_split(uuid, bigint) TO "postgres";
+
+REVOKE ALL ON FUNCTION accounting.unsettled_invoices() FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION accounting.unsettled_invoices() TO "postgres";
 
 REVOKE ALL ON FUNCTION accounting.lifecycle_command(jsonb) FROM PUBLIC,anon,authenticated;
 REVOKE ALL ON FUNCTION accounting.live_invoice_payments() FROM PUBLIC, anon, authenticated, service_role;
@@ -6807,6 +6993,30 @@ BEGIN
     'projects',(SELECT coalesce(jsonb_agg(jsonb_build_object('project_ref',pr.project_ref,'project_name',pr.project_name,'customer_name',pr.customer_name,'party_id',s.party_map->>pr.project_ref) ORDER BY pr.project_name,pr.project_ref),'[]')
      FROM (SELECT i.project_ref,max(i.project_name) project_name,max(i.customer_name) customer_name FROM accounting.invoices i WHERE i.source_id=s.id GROUP BY i.project_ref) pr)) ORDER BY s.created_at,s.id),'[]') FROM accounting.invoice_sources s),
   'total',(SELECT count(*) FROM scoped),
+  -- On request: invoices paid at the source that no deposit explains, each with the near deposit it may be, and where a personal payment goes.
+  'owner_account',CASE WHEN view->>'unsettled'='true' THEN (SELECT jsonb_build_object('id',a.id,'name',a.name) FROM accounting.accounts a WHERE a.id=accounting.owner_draw_account()) END,
+  'owner_accounts',CASE WHEN view->>'unsettled'='true' THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.id,'name',a.name) ORDER BY a.name,a.id),'[]') FROM accounting.accounts a
+   WHERE a.type='equity' AND a.subtype='owner_equity' AND NOT a.is_archived) END,
+  'unsettled',CASE WHEN view->>'unsettled'='true' THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('invoice_id',u.invoice_id,'version',i.version,'source_id',i.source_id,'external_id',i.external_id,
+    'number',i.number,'project_ref',i.project_ref,'project_name',i.project_name,'customer_name',i.customer_name,'party_id',u.party_id,'party_name',(SELECT p.name FROM accounting.parties p WHERE p.id=u.party_id),
+    'issue_date',i.issue_date,'paid_date',u.paid_date,'total_cents',i.total_cents::text,'linked_cents',u.linked_cents::text,'outstanding_cents',u.outstanding_cents::text,
+    'deposit',CASE WHEN m.entry_id IS NOT NULL THEN jsonb_build_object('entry_id',m.entry_id,'entry_date',m.entry_date,'version',m.version,'amount_cents',m.capacity::text) END,
+    'writeoff_cents',CASE WHEN m.entry_id IS NOT NULL THEN (u.outstanding_cents-m.capacity)::text WHEN u.linked_cents>0 AND u.outstanding_cents<=least(500,i.total_cents/100) THEN u.outstanding_cents::text END)
+    ORDER BY u.paid_date,i.number,i.id),'[]')
+   FROM accounting.unsettled_invoices() u JOIN accounting.invoices i ON i.id=u.invoice_id
+   LEFT JOIN LATERAL (
+    -- The client's deposit nearest the paid date, within two weeks, with room left that covers the invoice to within the write-off allowance.
+    SELECT d.id entry_id,d.entry_date,d.version,d.capacity FROM (
+     SELECT je.id,je.entry_date,je.version,
+      coalesce((SELECT -sum(l.amount_cents) FROM accounting.journal_lines l JOIN accounting.accounts a ON a.id=l.account_id WHERE l.entry_id=je.id AND a.subtype NOT IN ('bank','cash','card') AND l.amount_cents<0),0)
+      -coalesce((SELECT sum(p.amount_cents) FROM accounting.live_invoice_payments() p WHERE p.entry_id=je.id),0) capacity
+     FROM accounting.journal_entries je
+     WHERE je.payee_id=u.party_id AND je.entry_date BETWEEN u.paid_date-14 AND u.paid_date+14 AND je.status<>'discarded' AND je.reverses_entry_id IS NULL
+      AND je.transfer_group_id IS NULL AND je.pair_entry_id IS NULL AND NOT EXISTS(SELECT 1 FROM accounting.journal_entries r WHERE r.reverses_entry_id=je.id)
+      AND EXISTS(SELECT 1 FROM accounting.journal_lines l JOIN accounting.accounts a ON a.id=l.account_id WHERE l.entry_id=je.id AND a.subtype IN ('bank','cash') AND l.amount_cents>0)
+      AND NOT EXISTS(SELECT 1 FROM accounting.periods pr WHERE pr.status='locked' AND pr.month>=date_trunc('month',je.entry_date)::date)) d
+    WHERE d.capacity>0 AND d.capacity<=u.outstanding_cents AND u.outstanding_cents-d.capacity<=least(500,i.total_cents/100)
+    ORDER BY abs(d.entry_date-u.paid_date),d.id LIMIT 1) m ON true) END,
   -- On request: deposits since the accrual start that were never linked and look like invoice payments, for the owner's review.
   'matches',CASE WHEN view->>'matches'='true' THEN (SELECT coalesce(jsonb_agg(m.row ORDER BY m.entry_date DESC,m.id),'[]') FROM (
    SELECT e.id,e.entry_date,jsonb_build_object('entry_id',e.id,'version',e.version,'entry_date',e.entry_date,'memo',e.memo,'payee_name',(SELECT p.name FROM accounting.parties p WHERE p.id=e.payee_id),

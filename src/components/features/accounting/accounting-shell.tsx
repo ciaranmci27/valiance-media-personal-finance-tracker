@@ -824,6 +824,7 @@ function AccountingBooksInner({
                   void transactionAction(transactionRowAction(entry), entry)
                 }
                 onAdd={(direction) => setSimpleEditor({ direction })}
+                onRefresh={refreshTransactionBooks}
               />
             )}
             {view === "journal" && (

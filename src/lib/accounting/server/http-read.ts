@@ -521,6 +521,7 @@ export async function answerAccountingRead(
           party_id: z.guid().optional(),
           status: z.enum(["open", "all"]).default("open"),
           matches: z.enum(["true"]).optional(),
+          unsettled: z.enum(["true"]).optional(),
           offset: z.coerce.number().int().min(0).max(10000000).default(0),
           limit: z.coerce.number().int().min(1).max(200).default(100),
         })

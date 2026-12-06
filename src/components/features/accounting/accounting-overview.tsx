@@ -50,6 +50,8 @@ import {
 } from "@/lib/accounting/transactions";
 import type { BooksMetadata } from "./types";
 import { useAccountingRead } from "./use-accounting-read";
+import { UnsettledInvoices } from "./accounting-unsettled-invoices";
+import type { WorkflowCommand } from "@/lib/accounting/workflows";
 import {
   syncOverdue,
   type ReceivablesView,
@@ -194,6 +196,7 @@ export function AccountingOverview({
   onEntry,
   onAdd,
   onIntent,
+  onRefresh,
 }: {
   data: AccountingWorkspace;
   manage: BooksMetadata;
@@ -211,6 +214,8 @@ export function AccountingOverview({
   onAdd: (direction: "in" | "out") => void;
   /** A pointer or focus on a link to another screen: warm it before the click. */
   onIntent?: (view: AccountingView) => void;
+  /** After a change made here: the ledger and reports read again. */
+  onRefresh?: (command?: WorkflowCommand) => Promise<void> | void;
 }) {
   const [range, setRange] = useState<Range>("12mo");
   // Every read is keyed exactly as the shell warms it (see lib/accounting/preload),
@@ -232,9 +237,9 @@ export function AccountingOverview({
     { view: "feeds" },
     { enabled: enabled && feedsProp === undefined },
   );
-  // Only the connections matter here, so one invoice row is enough.
+  // The connections and the paid invoices no deposit explains; one invoice row is enough.
   const receivablesRead = useAccountingRead<ReceivablesView>(
-    { view: "receivables", limit: "1" },
+    { view: "receivables", limit: "1", unsettled: "true" },
     { enabled },
   );
   const draftsRead = useAccountingRead<{ entries: JournalEntry[] }>(
@@ -379,6 +384,7 @@ export function AccountingOverview({
   });
 
   const reviewCount = data.needs_review_count ?? data.draft_count;
+  const unsettledCount = receivablesRead.data?.unsettled?.length ?? 0;
   const closeDrafts = close?.drafts ?? reviewCount;
   const offBanks = (close?.banks ?? []).filter(
     (b) => b.difference_cents !== null && BigInt(b.difference_cents) !== ZERO,
@@ -397,7 +403,11 @@ export function AccountingOverview({
     const id = p.categoryLines[0]?.account_id;
     const name = id ? accounts.get(id)?.name : undefined;
     if (!name)
-      return entry.lines.length > 2 ? "Journal entry" : "Uncategorized";
+      // An entry with no bank line moves no money in or out of a bank, so it is
+      // a journal entry, not an uncategorized bank transaction.
+      return entry.lines.length > 2 || !p.bankLine
+        ? "Journal entry"
+        : "Uncategorized";
     return profileMap.get(id!)?.purpose?.startsWith("uncategorized")
       ? "Uncategorized"
       : name;
@@ -606,16 +616,16 @@ export function AccountingOverview({
           title="Needs review"
           className="stagger-6"
           right={
-            reviewCount > 0 || uncategorized > ZERO ? (
+            reviewCount + unsettledCount > 0 || uncategorized > ZERO ? (
               <span className="flex items-center gap-2">
                 {uncategorized > ZERO && (
                   <span className="text-xs text-muted-foreground tabular-nums">
                     <MaskedValue value={money(uncategorized)} /> uncategorized
                   </span>
                 )}
-                {reviewCount > 0 && (
+                {reviewCount + unsettledCount > 0 && (
                   <span className="rounded-full bg-copper/20 px-2 py-0.5 text-xs font-semibold tabular-nums text-copper">
-                    {reviewCount}
+                    {reviewCount + unsettledCount}
                   </span>
                 )}
               </span>
@@ -625,7 +635,7 @@ export function AccountingOverview({
           {() =>
             drafts === null ? (
               <RowSkeleton rows={4} />
-            ) : drafts.length === 0 ? (
+            ) : drafts.length === 0 && unsettledCount === 0 ? (
               <div className="flex h-full min-h-[180px] flex-col items-center justify-center text-center">
                 <CheckCircle2
                   size={26}
@@ -642,21 +652,35 @@ export function AccountingOverview({
                 </p>
               </div>
             ) : (
-              <div className="-mx-2 space-y-0.5">
-                {drafts.map((e) => entryRow(e, true))}
-                <div className="px-2 pt-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full"
-                    onClick={onReview}
-                    {...intent("journal")}
-                  >
-                    Review all
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </Button>
-                </div>
-              </div>
+              <>
+                {receivablesRead.data && (
+                  <UnsettledInvoices
+                    view={receivablesRead.data}
+                    demo={demo}
+                    onSaved={async (command) => {
+                      await onRefresh?.(command);
+                      await receivablesRead.reload();
+                    }}
+                  />
+                )}
+                {drafts.length > 0 && (
+                  <div className="-mx-2 space-y-0.5">
+                    {drafts.map((e) => entryRow(e, true))}
+                    <div className="px-2 pt-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full"
+                        onClick={onReview}
+                        {...intent("journal")}
+                      >
+                        Review all
+                        <ArrowRight size={14} aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
             )
           }
         </PanelCard>

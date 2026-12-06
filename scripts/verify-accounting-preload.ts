@@ -116,7 +116,11 @@ assert.deepEqual(JSON.parse(overview[0].filter), {
   offset: 0,
 });
 // The invoice sources, for the overview's sync warning.
-assert.deepEqual(overview[1], { view: "receivables", limit: "1" });
+assert.deepEqual(overview[1], {
+  view: "receivables",
+  limit: "1",
+  unsettled: "true",
+});
 assert.equal(
   overview[2].filter,
   '{"review":"needs_review","sort":"date_desc","offset":0,"limit":5}',

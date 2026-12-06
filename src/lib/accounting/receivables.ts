@@ -36,6 +36,26 @@ export const invoiceCommandSchema = z.discriminatedUnion("type", [
   z
     .object({ type: z.literal("invoice.retry"), id, expected_version: version })
     .strict(),
+  // An invoice paid at the source that no deposit explains: paid to the owner
+  // personally, or a deposit a little short (linked, the rest written off).
+  z
+    .object({
+      type: z.literal("invoice.settle"),
+      id,
+      invoice_id: id,
+      expected_version: version,
+      mode: z.enum(["owner", "shortfall"]),
+      entry_id: id.optional(),
+      account_id: id.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("invoice.unsettle"),
+      id,
+      expected_version: version,
+    })
+    .strict(),
   z
     .object({
       type: z.literal("invoice.auto_link"),
@@ -59,6 +79,8 @@ export type LinkSyncState =
   | "removing"
   | "removed"
   | "failed";
+/** Who made a link: the matcher, the owner, or a settlement the books made themselves. */
+export type LinkMatchedBy = "rule" | "owner" | "settle";
 export type SourceStatus = "active" | "paused" | "auth_failed" | "disconnected";
 export type LineType =
   | "hourly"
@@ -112,7 +134,7 @@ export interface InvoiceLink {
   entry_id: string;
   entry_date: string;
   amount_cents: string;
-  matched_by: "rule" | "owner";
+  matched_by: LinkMatchedBy;
   sync_state: LinkSyncState;
   last_error: string;
   live: boolean;
@@ -150,6 +172,38 @@ export interface ReceivablesView {
   invoices: SourceInvoice[];
   /** With matches=true: deposits since the accrual start never linked that look like invoice payments. */
   matches?: InvoiceMatch[] | null;
+  /** With unsettled=true: invoices paid at the source a week ago or more that no deposit explains. */
+  unsettled?: UnsettledInvoice[] | null;
+  /** With unsettled=true: where a payment to the owner personally is drawn from, when the books know. */
+  owner_account?: { id: string; name: string } | null;
+  /** With unsettled=true: every owner equity account, to choose from when the books do not know. */
+  owner_accounts?: { id: string; name: string }[] | null;
+}
+export interface UnsettledInvoice {
+  invoice_id: string;
+  version: number;
+  source_id: string;
+  external_id: string;
+  number: string;
+  project_ref: string;
+  project_name: string;
+  customer_name: string;
+  party_id: string | null;
+  party_name: string | null;
+  issue_date: string;
+  paid_date: string;
+  total_cents: string;
+  linked_cents: string;
+  outstanding_cents: string;
+  /** The client's deposit near the paid date that covers this invoice to within the write-off allowance. */
+  deposit: {
+    entry_id: string;
+    entry_date: string;
+    version: number;
+    amount_cents: string;
+  } | null;
+  /** What a short payment leaves to write off; null when it is not a short payment. */
+  writeoff_cents: string | null;
 }
 export interface InvoiceMatch {
   entry_id: string;
@@ -168,7 +222,7 @@ export interface EntryInvoiceLink {
   number: string;
   project_name: string;
   amount_cents: string;
-  matched_by: "rule" | "owner";
+  matched_by: LinkMatchedBy;
   sync_state: LinkSyncState;
   last_error: string;
   live: boolean;
@@ -210,8 +264,10 @@ export const SUGGESTION_REASONS: Record<InvoiceSuggestion["reason"], string> = {
 export function linkStateLabel(link: {
   sync_state: LinkSyncState;
   live: boolean;
+  matched_by?: LinkMatchedBy;
 }) {
   if (!link.live) return "No longer counts";
+  if (link.matched_by === "settle") return "Settled in the books";
   return {
     pending: "Sending to invoices",
     synced: "Marked paid",

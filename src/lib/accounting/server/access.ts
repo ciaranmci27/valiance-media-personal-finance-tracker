@@ -46,8 +46,7 @@ export async function accountingClient() {
     view: "session",
     params: {},
   });
-  if (error)
-    throw new Error("The books are not set up for this account.");
+  if (error) throw new Error("The books are not set up for this account.");
   return accounting;
 }
 
@@ -105,8 +104,7 @@ export function accountingError(message: string): string {
       "Choose an active bank or card account in the account settings.",
     ACCT_TRANSFER_ALREADY_LINKED:
       "A selected entry already belongs to a transfer group.",
-    ACCT_OWNER_ONLY:
-      "Only the owner can convert transactions into a transfer.",
+    ACCT_OWNER_ONLY: "Only the owner can convert transactions into a transfer.",
     ACCT_TRANSIT_REQUIRED:
       "Choose a Transfers in transit account on the Accounts screen first.",
     ACCT_TRANSFER_SIDE_STATUS:
@@ -173,7 +171,8 @@ export function accountingError(message: string): string {
       "Choose an income account for each kind of invoice line (reimbursements may use an expense account).",
     ACCT_INVALID_PARTY_MAP:
       "Choose a client contact for each project. Approve suggested contacts first.",
-    ACCT_INVALID_ACCRUAL_START: "The accrual view starts on the first of a month.",
+    ACCT_INVALID_ACCRUAL_START:
+      "The accrual view starts on the first of a month.",
     ACCT_ACCRUAL_ACCOUNT:
       "That account belongs to the accrual view and never takes entries. Choose another account.",
     ACCT_LINK_DEPOSIT_REQUIRED:
@@ -181,8 +180,26 @@ export function accountingError(message: string): string {
     ACCT_LINK_INVOICE_NOT_OPEN:
       "That invoice is not open: it is a draft, voided, gone from the invoicing app or already fully linked.",
     ACCT_LINK_EXCEEDS_INVOICE: "That is more than the invoice still owes.",
-    ACCT_LINK_EXCEEDS_DEPOSIT: "That is more than this deposit has left to apply.",
+    ACCT_LINK_EXCEEDS_DEPOSIT:
+      "That is more than this deposit has left to apply.",
     ACCT_LINK_EXISTS: "This deposit is already linked to that invoice.",
+    ACCT_SETTLE_NOT_PAID:
+      "The invoicing app does not show this invoice paid in full. Fix it there; the next sync updates the books.",
+    ACCT_SETTLE_NOTHING_OWED: "The books already explain this invoice in full.",
+    ACCT_SETTLE_EXISTS:
+      "This invoice is already settled in the books. Undo that first.",
+    ACCT_SETTLE_UNDO_REQUIRED:
+      "This entry settled an invoice. Use Undo on its invoice link, then settle the invoice again if needed.",
+    ACCT_SETTLE_OVER_CAP:
+      "That leaves more than the smaller of $5 or 1% of the invoice to write off. Link the right deposit instead.",
+    ACCT_SETTLE_DEPOSIT_REQUIRED:
+      "A write-off finishes a payment the books hold. Link the deposit first.",
+    ACCT_SETTLE_UNMAPPED:
+      "Choose an income account for each kind of line on this invoice in the invoicing app connection first.",
+    ACCT_OWNER_ACCOUNT_REQUIRED:
+      "Choose the owner equity account this payment is drawn from.",
+    ACCT_OWNER_ACCOUNT_INVALID:
+      "Choose an owner equity account for a payment made to you personally.",
     ACCT_FORBIDDEN: "Your account does not have access to the books.",
   };
   for (const [code, text] of Object.entries(known))

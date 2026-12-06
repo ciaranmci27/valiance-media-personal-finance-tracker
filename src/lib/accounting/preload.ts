@@ -280,7 +280,7 @@ export function viewQueries(
     case "overview":
       return [
         reportQuery("profit-loss", overviewReportFilter(ctx.to)),
-        { view: "receivables", limit: "1" },
+        { view: "receivables", limit: "1", unsettled: "true" },
         registerQuery({
           review: "needs_review",
           sort: "date_desc",

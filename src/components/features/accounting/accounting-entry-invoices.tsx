@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { FileCheck2, Link2, Unlink } from "lucide-react";
+import { FileCheck2, Link2, Undo2, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/inputs/Select";
 import { TextInput } from "@/components/ui/inputs/TextInput";
@@ -170,21 +170,42 @@ export function EntryInvoices({
                     </p>
                   </div>
                 </div>
-                {ending !== l.id && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={demo || command.busy}
-                    onClick={() => {
-                      setEnding(l.id);
-                      setReason("");
-                    }}
-                  >
-                    <Unlink aria-hidden="true" />
-                    Unlink
-                  </Button>
-                )}
+                {l.matched_by === "settle"
+                  ? // The books made this entry to settle the invoice: undo
+                    // reverses it and ends the link together.
+                    l.live && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={demo || command.busy}
+                        onClick={() =>
+                          void command.execute({
+                            type: "invoice.unsettle",
+                            id: l.id,
+                            expected_version: l.version,
+                          })
+                        }
+                      >
+                        <Undo2 aria-hidden="true" />
+                        Undo
+                      </Button>
+                    )
+                  : ending !== l.id && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={demo || command.busy}
+                        onClick={() => {
+                          setEnding(l.id);
+                          setReason("");
+                        }}
+                      >
+                        <Unlink aria-hidden="true" />
+                        Unlink
+                      </Button>
+                    )}
               </div>
               {ending === l.id && (
                 <form

@@ -30,7 +30,10 @@ async function main() {
       await db
         .query<{
           r: any;
-        }>("SELECT accounting.operate(jsonb_build_object('key',$1::text,'command',$2::jsonb)) r", [key, JSON.stringify(c)])
+        }>(
+          "SELECT accounting.operate(jsonb_build_object('key',$1::text,'command',$2::jsonb)) r",
+          [key, JSON.stringify(c)],
+        )
         .catch((e) => {
           throw new Error(`${JSON.stringify(c)}: ${e.message}`);
         })
@@ -58,8 +61,8 @@ async function main() {
       );
       for (const row of rows)
         await db.query(
-          `INSERT INTO accounting.invoices(id,source_id,external_id,number,project_ref,project_name,issue_date,status,total_cents,lines)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]')`,
+          `INSERT INTO accounting.invoices(id,source_id,external_id,number,project_ref,project_name,issue_date,status,total_cents,lines,payments)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
           [
             row.id,
             source,
@@ -70,6 +73,8 @@ async function main() {
             row.issued,
             row.status ?? "issued",
             row.total,
+            JSON.stringify(row.lines ?? []),
+            JSON.stringify(row.payments ?? []),
           ],
         );
       await db.exec("COMMIT");
@@ -608,6 +613,345 @@ async function main() {
     });
     check((await receivables()).accrual_start, "2026-02-01");
     check(BigInt(await revision()) > BigInt(moved), true);
+
+    // ---- Paid at the source with no deposit: the owner settles it ------------------
+    // Money the client paid the owner personally, or a deposit a few cents short, is
+    // explained by one posted entry the books make themselves and link to the invoice.
+    const projectRevenue = randomUUID();
+    await cmd({
+      type: "account.create",
+      id: projectRevenue,
+      name: "Project revenue",
+      account_type: "income",
+      subtype: "revenue",
+    });
+    const sourceNow = (await receivables()).sources[0];
+    await cmd({
+      type: "invoice_source.save",
+      id: source,
+      expected_version: sourceNow.version,
+      account_map: {
+        hourly: account(5),
+        fixed: projectRevenue,
+        recurring: account(5),
+      },
+    });
+    const distributions = await asSystem(() =>
+      one<string>(
+        "SELECT id r FROM accounting.accounts WHERE system_purpose='distributions'",
+      ),
+    );
+    const daysAgo = (n: number) =>
+      new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+    const settleInv = {
+      personal: randomUUID(),
+      recent: randomUUID(),
+      partial: randomUUID(),
+      short: randomUUID(),
+      over: randomUUID(),
+      bare: randomUUID(),
+      january: randomUUID(),
+    };
+    const paid = (total: string, date: string) => ({
+      status: "paid",
+      total,
+      payments: [{ amount_cents: total, paid_date: date }],
+    });
+    await mirror(source, [
+      {
+        id: settleInv.personal,
+        number: "INV-8",
+        project: "proj-a",
+        issued: "2026-03-10",
+        ...paid("160000", "2026-03-12"),
+        lines: [
+          { type: "hourly", amount_cents: "100000" },
+          { type: "fixed", amount_cents: "60000" },
+        ],
+      },
+      {
+        id: settleInv.recent,
+        number: "INV-9",
+        project: "proj-a",
+        issued: daysAgo(10),
+        ...paid("20000", daysAgo(3)),
+        lines: [{ type: "hourly", amount_cents: "20000" }],
+      },
+      {
+        id: settleInv.partial,
+        number: "INV-10",
+        project: "proj-a",
+        issued: "2026-03-10",
+        status: "paid",
+        total: "50000",
+        payments: [{ amount_cents: "20000", paid_date: "2026-03-20" }],
+        lines: [{ type: "hourly", amount_cents: "50000" }],
+      },
+      {
+        id: settleInv.short,
+        number: "INV-11",
+        project: "proj-a",
+        issued: "2026-04-01",
+        ...paid("100000", "2026-04-03"),
+        lines: [
+          { type: "hourly", amount_cents: "70000" },
+          { type: "fixed", amount_cents: "30000" },
+        ],
+      },
+      {
+        id: settleInv.over,
+        number: "INV-12",
+        project: "proj-a",
+        issued: "2026-04-01",
+        ...paid("100000", "2026-04-05"),
+        lines: [{ type: "hourly", amount_cents: "100000" }],
+      },
+      {
+        id: settleInv.bare,
+        number: "INV-13",
+        project: "proj-a",
+        issued: "2026-04-01",
+        ...paid("30000", "2026-04-06"),
+        lines: [{ type: "hourly", amount_cents: "30000" }],
+      },
+      {
+        id: settleInv.january,
+        number: "INV-14",
+        project: "proj-a",
+        issued: "2025-12-20",
+        ...paid("50000", "2026-01-20"),
+        lines: [{ type: "hourly", amount_cents: "50000" }],
+      },
+    ]);
+    const unsettled = async () =>
+      (await receivables({ unsettled: "true", limit: 1 })) as any;
+    const row = async (invoice: string) =>
+      (await unsettled()).unsettled.find((u: any) => u.invoice_id === invoice);
+    const version = async (invoice: string) =>
+      (await receivables({ status: "all", limit: 200 })).invoices.find(
+        (i: any) => i.id === invoice,
+      ).version;
+    const settle = async (
+      invoice: string,
+      mode: "owner" | "shortfall",
+      extra: object = {},
+    ) =>
+      cmd({
+        type: "invoice.settle",
+        id: randomUUID(),
+        invoice_id: invoice,
+        expected_version: await version(invoice),
+        mode,
+        ...extra,
+      });
+    const entryLines = (entry: string) =>
+      asSystem(() =>
+        one<any>(
+          "SELECT jsonb_agg(jsonb_build_array(account_id,amount_cents::text) ORDER BY amount_cents DESC,account_id) r FROM accounting.journal_lines WHERE entry_id=$1",
+          [entry],
+        ),
+      );
+    const linkRow = (link: string) =>
+      asSystem(() =>
+        one<any>(
+          "SELECT jsonb_build_object('matched_by',matched_by,'sync_state',sync_state,'removed',removed_at IS NOT NULL,'version',version) r FROM accounting.invoice_payments WHERE id=$1",
+          [link],
+        ),
+      );
+    const pushPlan = () =>
+      asSystem(() =>
+        one<any[]>("SELECT accounting.invoice_push_plan($1) r", [source]),
+      );
+
+    // The review lists invoices paid in full at the source a week ago or more that the books cannot explain.
+    const listed = await unsettled();
+    check(listed.owner_account?.id, distributions);
+    check(
+      listed.unsettled
+        .map((u: any) => u.number)
+        .filter((n: string) => ["INV-8", "INV-9", "INV-10"].includes(n)),
+      ["INV-8"],
+    );
+    check(
+      [
+        (await row(settleInv.personal)).outstanding_cents,
+        (await row(settleInv.personal)).paid_date,
+      ],
+      ["160000", "2026-03-12"],
+    );
+    // Only an invoice the source shows paid in full can be settled.
+    await rejects(settle(inv.three, "owner"), /ACCT_SETTLE_NOT_PAID/);
+    await rejects(settle(settleInv.partial, "owner"), /ACCT_SETTLE_NOT_PAID/);
+    await rejects(
+      settle(settleInv.personal, "owner", { account_id: account(5) }),
+      /ACCT_OWNER_ACCOUNT_INVALID/,
+    );
+
+    // Paid to the owner personally: income by line type, the draw on owner equity, linked and never pushed.
+    const personal = await settle(settleInv.personal, "owner");
+    const personalEntry = await detail(personal.entry_id);
+    check(
+      [
+        personalEntry.status,
+        personalEntry.entry_date,
+        personalEntry.payee_id,
+        personalEntry.memo,
+      ],
+      ["posted", "2026-03-12", clientA, "INV-8 paid to the owner personally"],
+    );
+    check(
+      await entryLines(personal.entry_id),
+      [
+        [distributions, "160000"],
+        [projectRevenue, "-60000"],
+        [account(5), "-100000"],
+      ].sort((a, b) => Number(b[1]) - Number(a[1])),
+    );
+    check(await linkRow(personal.link_id), {
+      matched_by: "settle",
+      sync_state: "synced",
+      removed: false,
+      version: 1,
+    });
+    check(await row(settleInv.personal), undefined);
+    const pushes = async (link: string) =>
+      (await pushPlan()).some((p: any) => p.link_id === link);
+    check(await pushes(personal.link_id), false);
+    await rejects(
+      settle(settleInv.personal, "owner"),
+      /ACCT_SETTLE_NOTHING_OWED/,
+    );
+    // A settle link is undone with its entry, never unlinked on its own.
+    await rejects(
+      cmd({
+        type: "invoice.unlink",
+        id: personal.link_id,
+        expected_version: 1,
+        reason: "Wrong",
+      }),
+      /ACCT_SETTLE_UNDO_REQUIRED/,
+    );
+
+    // Undo reverses the entry and ends its link at once; settling again books the income once.
+    await cmd({
+      type: "invoice.unsettle",
+      id: personal.link_id,
+      expected_version: 1,
+    });
+    check(await linkRow(personal.link_id), {
+      matched_by: "settle",
+      sync_state: "removed",
+      removed: true,
+      version: 2,
+    });
+    check((await row(settleInv.personal)).outstanding_cents, "160000");
+    check(await pushes(personal.link_id), false);
+    const again = await settle(settleInv.personal, "owner");
+    const income = () =>
+      asSystem(() =>
+        one<string>(
+          `SELECT coalesce(sum(l.amount_cents),0)::text r FROM accounting.journal_lines l JOIN accounting.journal_entries e ON e.id=l.entry_id
+           WHERE e.status='posted' AND l.account_id IN ($1,$2) AND (e.id IN ($3,$4) OR e.reverses_entry_id IN ($3,$4))`,
+          [account(5), projectRevenue, personal.entry_id, again.entry_id],
+        ),
+      );
+    check(await income(), "-160000");
+    // Editing a settle entry would leave its income unlinked beside the invoice's: the edit is refused, Undo is the way.
+    const againEntry = await detail(again.entry_id);
+    await rejects(
+      cmd({
+        type: "entry.correct",
+        id: again.entry_id,
+        expected_version: againEntry.version,
+        entry_date: "2026-03-13",
+        memo: againEntry.memo,
+        reason: "Wrong day",
+        lines: againEntry.lines.map((l: any) => ({
+          account_id: l.account_id,
+          amount_cents: l.amount_cents,
+          memo: "",
+        })),
+      }),
+      /ACCT_SETTLE_UNDO_REQUIRED/,
+    );
+    // A settle entry reversed from the ledger ends its link the same way, without telling the source anything.
+    await cmd({
+      type: "entry.reverse",
+      id: again.entry_id,
+      expected_version: againEntry.version,
+      reversal_date: againEntry.entry_date,
+      reason: "Booked by mistake",
+    });
+    await asSystem(() =>
+      one<number>("SELECT accounting.invoice_retire_dead($1) r", [source]),
+    );
+    check((await linkRow(again.link_id)).sync_state, "removed");
+    check(await pushes(again.link_id), false);
+    check(await income(), "0");
+
+    // A deposit a few cents short: link it and write the difference off, split like the invoice.
+    const shortDeposit = await deposit(
+      "2026-04-03",
+      "99941",
+      clientA,
+      account(5),
+    );
+    check((await row(settleInv.short)).deposit?.entry_id, shortDeposit.id);
+    check((await row(settleInv.short)).writeoff_cents, "59");
+    const short = await settle(settleInv.short, "shortfall", {
+      entry_id: shortDeposit.id,
+    });
+    const adjustments = await asSystem(() =>
+      one<any>(
+        "SELECT jsonb_build_object('id',id,'type',type,'contra',is_contra) r FROM accounting.accounts WHERE system_purpose='invoice_adjustments'",
+      ),
+    );
+    check([adjustments.type, adjustments.contra], ["income", true]);
+    check((await detail(short.entry_id)).entry_date, "2026-04-03");
+    check(await entryLines(short.entry_id), [
+      [adjustments.id, "59"],
+      [projectRevenue, "-18"],
+      [account(5), "-41"],
+    ]);
+    check(
+      (await receivables({ status: "all", limit: 200 })).invoices.find(
+        (i: any) => i.id === settleInv.short,
+      ).outstanding_cents,
+      "0",
+    );
+    check(await pushes(short.link_id), false);
+    // Beyond the smaller of $5 or 1% of the invoice it is not a short payment: nothing is linked.
+    const overDeposit = await deposit(
+      "2026-04-05",
+      "99000",
+      clientA,
+      account(5),
+    );
+    check((await row(settleInv.over)).writeoff_cents, null);
+    await rejects(
+      settle(settleInv.over, "shortfall", { entry_id: overDeposit.id }),
+      /ACCT_SETTLE_OVER_CAP/,
+    );
+    check((await detail(overDeposit.id)).invoice_links, []);
+    await rejects(
+      settle(settleInv.bare, "shortfall"),
+      /ACCT_SETTLE_DEPOSIT_REQUIRED/,
+    );
+
+    // A payment in a locked month is booked on the first open day, its real date in the memo.
+    const januarySettle = await settle(settleInv.january, "owner");
+    const januaryEntry = await detail(januarySettle.entry_id);
+    check(
+      [januaryEntry.entry_date, januaryEntry.memo],
+      ["2026-02-01", "INV-14 paid to the owner personally on Jan 20, 2026"],
+    );
+
+    // Alex's digest carries the backlog as one info item.
+    const attention = await one<any>("SELECT accounting.attention('{}') r");
+    const unexplained = attention.items.filter(
+      (i: any) => i.kind === "invoice_paid_unexplained",
+    );
+    check([unexplained.length, unexplained[0]?.severity], [1, "info"]);
 
     console.log(`Invoice sources and deposit links: ${checks} checks passed.`);
   } finally {
