@@ -656,6 +656,51 @@ async function main() {
       ["synced", null, 1],
     );
 
+    // ---- Paid by hand after the last pull: the worker pulls before it pushes ----------
+    app.invoice("9", "proj-a", "2026-03-20", 800, [
+      {
+        id: "9a",
+        item_type: "fixed",
+        description: "Audit",
+        amount: 800,
+        service_start_date: null,
+        service_end_date: null,
+      },
+    ]);
+    await run();
+    app.state.invoices.get("9")!.payments.push({
+      id: "hand-9",
+      amount: 800,
+      paid_date: "2026-03-25",
+      external_id: null,
+      recorded_via: "app",
+    });
+    app.state.invoices.get("9")!.status = "paid";
+    const d9 = await deposit("2026-03-26", "80000");
+    await cmd({
+      type: "invoice.link",
+      id: randomUUID(),
+      entry_id: d9.id,
+      allocations: [
+        {
+          invoice_id: await sql<string>(
+            "SELECT id r FROM accounting.invoices WHERE external_id='9'",
+          ),
+          amount_cents: "80000",
+        },
+      ],
+    });
+    await run({ pushOnly: true });
+    const l9 = await link(d9.id);
+    check(
+      [
+        l9.sync_state,
+        l9.external_payment_id,
+        app.state.invoices.get("9")!.payments.length,
+      ],
+      ["synced", null, 1],
+    );
+
     // ---- Unlinking removes the payment the books recorded ------------------------
     await cmd({
       type: "invoice.unlink",

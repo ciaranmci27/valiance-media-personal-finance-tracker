@@ -16,11 +16,12 @@ import { useAccountingCommand } from "./use-accounting-command";
 const FIRST_ROWS = 3;
 
 /**
- * Invoices the invoicing app shows paid a week ago or more that no deposit
- * explains, each with the answer it most likely needs: link the near deposit
- * and write off the few cents it is short, or book it as paid to the owner
- * personally. Either answer makes one posted entry the transaction itself
- * can undo; a wrong paid status is fixed in the invoicing app instead.
+ * Invoices whose payment in the invoicing app, a week old or more, no deposit
+ * explains, paid in full or only part paid, each with the answer it most
+ * likely needs: link the near deposit (writing off the few cents it is short
+ * on an invoice paid in full), or book the payment as paid to the owner
+ * personally. A settle makes one posted entry the transaction itself can
+ * undo; a wrong payment is fixed in the invoicing app instead.
  */
 export function UnsettledInvoices({
   view,
@@ -61,6 +62,31 @@ export function UnsettledInvoices({
       .then((saved) => {
         if (saved) setConfirming(null);
       });
+  }
+
+  /** A part paid invoice just links its deposit for what the deposit has left; no write-off. */
+  function linkDeposit(row: UnsettledInvoice) {
+    if (!row.deposit) return;
+    return command.execute({
+      type: "invoice.link",
+      id: crypto.randomUUID(),
+      entry_id: row.deposit.entry_id,
+      expected_version: row.deposit.version,
+      allocations: [
+        { invoice_id: row.invoice_id, amount_cents: row.deposit.amount_cents },
+      ],
+    });
+  }
+
+  function paidLine(row: UnsettledInvoice) {
+    const when = `Paid ${dateShortLabel(row.paid_date)}`;
+    if (!row.paid_in_full)
+      return `Part paid ${dateShortLabel(row.paid_date)} · ${row.deposit ? "deposit not linked" : "no deposit"}`;
+    if (row.writeoff_cents !== null && row.writeoff_cents !== "0")
+      return `${when} · deposit ${money(row.writeoff_cents)} short`;
+    return row.writeoff_cents === "0"
+      ? `${when} · deposit not linked`
+      : `${when} · no deposit`;
   }
 
   function shortfallLabel(row: UnsettledInvoice) {
@@ -105,21 +131,17 @@ export function UnsettledInvoices({
                     {row.party_name || row.customer_name || row.project_name}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">
-                    {row.writeoff_cents !== null && row.writeoff_cents !== "0"
-                      ? `Paid ${dateShortLabel(row.paid_date)} · deposit ${money(row.writeoff_cents)} short`
-                      : row.writeoff_cents === "0"
-                        ? `Paid ${dateShortLabel(row.paid_date)} · deposit not linked`
-                        : `Paid ${dateShortLabel(row.paid_date)} · no deposit`}
+                    {paidLine(row)}
                   </span>
                 </span>
                 <span className="shrink-0 text-sm font-medium tabular-nums">
-                  <MaskedValue value={money(row.outstanding_cents)} />
+                  <MaskedValue value={money(row.unexplained_cents)} />
                 </span>
               </div>
               {confirming === row.invoice_id ? (
                 <div className="mt-2 space-y-3 rounded-lg bg-[rgba(var(--ink),0.04)] p-3 sm:ml-11">
                   <p className="text-xs leading-relaxed">
-                    Books {money(row.outstanding_cents)} as income on{" "}
+                    Books {money(row.unexplained_cents)} as income on{" "}
                     {dateLabel(row.paid_date)}
                     {owner
                       ? `, and the same amount as a draw from ${owner.name}.`
@@ -171,6 +193,16 @@ export function UnsettledInvoices({
                 </div>
               ) : (
                 <div className="mt-1.5 flex flex-wrap gap-1.5 sm:pl-11">
+                  {!row.paid_in_full && row.deposit && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={demo || command.busy}
+                      onClick={() => void linkDeposit(row)}
+                    >
+                      Link deposit
+                    </Button>
+                  )}
                   {row.writeoff_cents !== null && (
                     <Button
                       type="button"

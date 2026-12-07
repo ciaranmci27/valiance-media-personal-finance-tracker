@@ -20,7 +20,7 @@ import type { AccountingWorkspace } from "@/lib/accounting/contracts";
 import {
   LINE_TYPE_LABELS,
   SOURCE_STATUS_LABELS,
-  SUGGESTION_REASONS,
+  suggestionWhy,
   invoiceChipLabel,
   type InvoiceMatch,
   type InvoiceSource,
@@ -852,8 +852,7 @@ function BackfillReview({
               <p className="text-xs text-muted-foreground">
                 Looks like{" "}
                 {invoiceChipLabel(m.suggestion.invoices.map((i) => i.number))} (
-                {SUGGESTION_REASONS[m.suggestion.reason]}
-                {m.suggestion.ambiguous ? ", the oldest of several" : ""})
+                {suggestionWhy(m.suggestion, money)})
               </p>
             </div>
             {!m.suggestion.auto && (

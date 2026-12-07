@@ -184,7 +184,7 @@ export function accountingError(message: string): string {
       "That is more than this deposit has left to apply.",
     ACCT_LINK_EXISTS: "This deposit is already linked to that invoice.",
     ACCT_SETTLE_NOT_PAID:
-      "The invoicing app does not show this invoice paid in full. Fix it there; the next sync updates the books.",
+      "The invoicing app shows no payment on this invoice that the books still need to book. A write-off also needs it paid in full there. Fix it there; the next sync updates the books.",
     ACCT_SETTLE_NOTHING_OWED: "The books already explain this invoice in full.",
     ACCT_SETTLE_EXISTS:
       "This invoice is already settled in the books. Undo that first.",

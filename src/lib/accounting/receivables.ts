@@ -195,14 +195,18 @@ export interface UnsettledInvoice {
   total_cents: string;
   linked_cents: string;
   outstanding_cents: string;
-  /** The client's deposit near the paid date that covers this invoice to within the write-off allowance. */
+  /** What the invoicing app shows paid beyond what the books' links explain. */
+  unexplained_cents: string;
+  /** Paid in full at the source; false while the invoice is only part paid. */
+  paid_in_full: boolean;
+  /** The client's deposit near the paid date that covers the unexplained payment to within the write-off allowance. */
   deposit: {
     entry_id: string;
     entry_date: string;
     version: number;
     amount_cents: string;
   } | null;
-  /** What a short payment leaves to write off; null when it is not a short payment. */
+  /** What a short payment leaves to write off; null when it is not a short payment, and always on a part paid invoice. */
   writeoff_cents: string | null;
 }
 export interface InvoiceMatch {
@@ -229,7 +233,7 @@ export interface EntryInvoiceLink {
 }
 /** On a deposit with money still unapplied: the open invoices it looks like it pays, and why. */
 export interface InvoiceSuggestion {
-  reason: "exact_client" | "sum_client" | "exact_amount";
+  reason: "exact_client" | "sum_client" | "exact_amount" | "partial_client";
   auto: boolean;
   ambiguous: boolean;
   remaining_cents: string;
@@ -238,7 +242,10 @@ export interface InvoiceSuggestion {
     number: string;
     project_name: string;
     issue_date: string;
+    /** What linking applies to this invoice. */
     amount_cents: string;
+    /** What is still owed on it before the link. */
+    outstanding_cents: string;
   }[];
 }
 
@@ -259,7 +266,20 @@ export const SUGGESTION_REASONS: Record<InvoiceSuggestion["reason"], string> = {
   exact_client: "Same client, exact amount",
   sum_client: "Adds up to this client's open invoices",
   exact_amount: "Only open invoice at this amount",
+  partial_client: "Part of this client's only open invoice",
 };
+/** Why a suggestion fits, in a few words; for part of an invoice, how much of what is owed it pays. */
+export function suggestionWhy(
+  suggestion: InvoiceSuggestion,
+  money: (cents: string) => string,
+) {
+  const first = suggestion.invoices[0];
+  const part =
+    suggestion.reason === "partial_client" && first
+      ? `, ${money(first.amount_cents)} of ${money(first.outstanding_cents)} owed`
+      : "";
+  return `${SUGGESTION_REASONS[suggestion.reason]}${part}${suggestion.ambiguous ? ", the oldest of several" : ""}`;
+}
 /** Where a link stands with the invoicing system, in a few words. */
 export function linkStateLabel(link: {
   sync_state: LinkSyncState;

@@ -7,7 +7,7 @@ import { TextInput } from "@/components/ui/inputs/TextInput";
 import type { JournalEntry } from "@/lib/accounting/contracts";
 import { centsToDecimal, parseUsd } from "@/lib/accounting/money";
 import {
-  SUGGESTION_REASONS,
+  suggestionWhy,
   invoiceChipLabel,
   linkStateLabel,
   type ReceivablesView,
@@ -260,8 +260,7 @@ export function EntryInvoices({
             Looks like{" "}
             {invoiceChipLabel(suggestion.invoices.map((i) => i.number))}{" "}
             <span className="text-muted-foreground">
-              ({SUGGESTION_REASONS[suggestion.reason]}
-              {suggestion.ambiguous ? ", the oldest of several" : ""})
+              ({suggestionWhy(suggestion, money)})
             </span>
           </p>
           <Button

@@ -119,7 +119,7 @@ import { contactAffiliation } from "./accounting-party-form";
 import { Select } from "@/components/ui/inputs/Select";
 import { dateLabel, money, signedMoney } from "./format";
 import {
-  SUGGESTION_REASONS,
+  suggestionWhy,
   invoiceChipLabel,
   linkStateLabel,
 } from "@/lib/accounting/receivables";
@@ -1328,7 +1328,7 @@ export function AccountingTransactions({
     )
       return null;
     const names = invoiceChipLabel(found.invoices.map((i) => i.number));
-    const why = `${SUGGESTION_REASONS[found.reason]}${found.ambiguous ? ", the oldest of several" : ""}. Link to mark ${found.invoices.length > 1 ? "them" : "it"} paid`;
+    const why = `${suggestionWhy(found, money)}. Link to mark ${found.invoices.length > 1 ? "them" : "it"} ${found.reason === "partial_client" ? "part paid" : "paid"}`;
     return (
       <Tooltip content={why}>
         <button

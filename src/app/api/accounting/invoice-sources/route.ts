@@ -46,7 +46,7 @@ const requestSchema = z.discriminatedUnion("action", [
         .strict(),
     })
     .strict(),
-  // Sync now pulls and pushes one source; push only tells the sources about links the owner just made or ended.
+  // Sync now pulls and pushes one source; push tells it about links the owner just made or ended, after pulling it first.
   z.object({ action: z.literal("sync"), id: uuid }).strict(),
   z.object({ action: z.literal("push"), id: uuid.optional() }).strict(),
 ]);

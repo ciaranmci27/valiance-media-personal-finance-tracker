@@ -11,7 +11,12 @@ type Candidate = {
   auto: boolean;
   ambiguous: boolean;
   remaining_cents: string;
-  invoices: { invoice_id: string; number: string; amount_cents: string }[];
+  invoices: {
+    invoice_id: string;
+    number: string;
+    amount_cents: string;
+    outstanding_cents: string;
+  }[];
 };
 
 async function main() {
@@ -763,14 +768,31 @@ async function main() {
         one<any[]>("SELECT accounting.invoice_push_plan($1) r", [source]),
       );
 
-    // The review lists invoices paid in full at the source a week ago or more that the books cannot explain.
+    // The review lists invoices whose payment at the source, a week old or more, the books cannot explain:
+    // paid in full, or only part paid so far.
     const listed = await unsettled();
     check(listed.owner_account?.id, distributions);
     check(
       listed.unsettled
         .map((u: any) => u.number)
         .filter((n: string) => ["INV-8", "INV-9", "INV-10"].includes(n)),
-      ["INV-8"],
+      ["INV-8", "INV-10"],
+    );
+    check(
+      [
+        (await row(settleInv.partial)).paid_in_full,
+        (await row(settleInv.partial)).unexplained_cents,
+        (await row(settleInv.partial)).outstanding_cents,
+        (await row(settleInv.partial)).writeoff_cents,
+      ],
+      [false, "20000", "50000", null],
+    );
+    check(
+      [
+        (await row(settleInv.personal)).paid_in_full,
+        (await row(settleInv.personal)).unexplained_cents,
+      ],
+      [true, "160000"],
     );
     check(
       [
@@ -779,9 +801,12 @@ async function main() {
       ],
       ["160000", "2026-03-12"],
     );
-    // Only an invoice the source shows paid in full can be settled.
+    // Nothing paid at the source, nothing to settle; a write-off only finishes an invoice paid in full.
     await rejects(settle(inv.three, "owner"), /ACCT_SETTLE_NOT_PAID/);
-    await rejects(settle(settleInv.partial, "owner"), /ACCT_SETTLE_NOT_PAID/);
+    await rejects(
+      settle(settleInv.partial, "shortfall"),
+      /ACCT_SETTLE_NOT_PAID/,
+    );
     await rejects(
       settle(settleInv.personal, "owner", { account_id: account(5) }),
       /ACCT_OWNER_ACCOUNT_INVALID/,
@@ -946,12 +971,306 @@ async function main() {
       ["2026-02-01", "INV-14 paid to the owner personally on Jan 20, 2026"],
     );
 
+    // ---- Partial payments ------------------------------------------------------
+    // A second client with invoices of its own, so its deposits are judged on them alone.
+    const clientB = randomUUID();
+    await cmd({
+      type: "party.save",
+      id: clientB,
+      expected_version: 0,
+      name: "Birch Homes",
+      roles: ["client"],
+    });
+    await cmd({
+      type: "invoice_source.save",
+      id: source,
+      expected_version: (await receivables()).sources[0].version,
+      party_map: { "proj-a": clientA, "proj-part": clientB },
+    });
+    const partInv = {
+      deposit: randomUUID(),
+      hand: randomUUID(),
+      owner: randomUUID(),
+    };
+    await mirror(source, [
+      {
+        id: partInv.deposit,
+        number: "INV-20",
+        project: "proj-part",
+        issued: "2026-05-01",
+        total: "60000",
+        lines: [{ type: "hourly", amount_cents: "60000" }],
+      },
+    ]);
+    // Less than the client's only open invoice: suggested as part of it, for what the deposit has, never linked on its own.
+    const partDeposit = await deposit(
+      "2026-05-05",
+      "20000",
+      clientB,
+      account(5),
+    );
+    const part = await candidate(partDeposit.id);
+    check(
+      [
+        part?.reason,
+        part?.auto,
+        part?.ambiguous,
+        part?.remaining_cents,
+        part?.invoices.map((i) => [
+          i.number,
+          i.amount_cents,
+          i.outstanding_cents,
+        ]),
+      ],
+      ["partial_client", false, false, "20000", [["INV-20", "20000", "60000"]]],
+    );
+    const autoBefore = (await detail(partDeposit.id)).invoice_links.length;
+    await cmd({ type: "invoice.auto_link", id: randomUUID() });
+    check(
+      [autoBefore, (await detail(partDeposit.id)).invoice_links.length],
+      [0, 0],
+    );
+    const partLink = (
+      await cmd({
+        type: "invoice.link",
+        id: randomUUID(),
+        entry_id: partDeposit.id,
+        allocations: part!.invoices.map((i) => ({
+          invoice_id: i.invoice_id,
+          amount_cents: i.amount_cents,
+        })),
+      })
+    ).links[0];
+    const planFor = async (link: string) =>
+      (await pushPlan()).find((p: any) => p.link_id === link);
+    // Nothing recorded at the source by hand: the link's whole amount is recorded there.
+    check(
+      [
+        (await planFor(partLink.id)).amount_cents,
+        (await planFor(partLink.id)).source_outstanding_cents,
+      ],
+      ["20000", "60000"],
+    );
+    check(
+      (await receivables({ status: "all", limit: 200 })).invoices.find(
+        (i: any) => i.id === partInv.deposit,
+      ).outstanding_cents,
+      "40000",
+    );
+    // With money left on the deposit, an invoice bigger than the rest is no part payment of it.
+    check(await candidate(partDeposit.id), null);
+
+    // Paid in part at the source by hand: flagged once a week old, and the deposit for it is offered.
+    await mirror(source, [
+      {
+        id: partInv.hand,
+        number: "INV-21",
+        project: "proj-part",
+        issued: "2026-05-01",
+        total: "50000",
+        payments: [
+          { id: "pay-hand-1", amount_cents: "30000", paid_date: "2026-05-10" },
+        ],
+        lines: [{ type: "hourly", amount_cents: "50000" }],
+      },
+    ]);
+    check(
+      [
+        (await row(partInv.hand)).paid_in_full,
+        (await row(partInv.hand)).unexplained_cents,
+        (await row(partInv.hand)).deposit,
+      ],
+      [false, "30000", null],
+    );
+    const handDeposit = await deposit(
+      "2026-05-11",
+      "30000",
+      clientB,
+      account(5),
+    );
+    check(
+      [
+        (await row(partInv.hand)).deposit?.entry_id,
+        (await row(partInv.hand)).deposit?.amount_cents,
+        (await row(partInv.hand)).writeoff_cents,
+      ],
+      [handDeposit.id, "30000", null],
+    );
+    const handLink = (
+      await cmd({
+        type: "invoice.link",
+        id: randomUUID(),
+        entry_id: handDeposit.id,
+        expected_version: (await detail(handDeposit.id)).version,
+        allocations: [{ invoice_id: partInv.hand, amount_cents: "30000" }],
+      })
+    ).links[0];
+    check(await row(partInv.hand), undefined);
+    // The source already holds that money: the link records nothing, so the invoice is never paid twice.
+    check(
+      [
+        (await planFor(handLink.id)).amount_cents,
+        (await planFor(handLink.id)).source_outstanding_cents,
+      ],
+      ["0", "0"],
+    );
+    // A later deposit past what was recorded by hand records only the difference, here all of it.
+    const restDeposit = await deposit(
+      "2026-05-20",
+      "20000",
+      clientB,
+      account(5),
+    );
+    const restLink = (
+      await cmd({
+        type: "invoice.link",
+        id: randomUUID(),
+        entry_id: restDeposit.id,
+        allocations: [{ invoice_id: partInv.hand, amount_cents: "20000" }],
+      })
+    ).links[0];
+    check((await planFor(restLink.id)).amount_cents, "20000");
+
+    // A link's share never depends on whether the links before or after it were sent yet, so a retry asks for the same amount.
+    const orderInv = randomUUID();
+    await mirror(source, [
+      {
+        id: orderInv,
+        number: "INV-23",
+        project: "proj-order",
+        issued: "2026-05-01",
+        total: "100000",
+        payments: [
+          { id: "pay-order-1", amount_cents: "30000", paid_date: "2026-05-10" },
+        ],
+        lines: [{ type: "hourly", amount_cents: "100000" }],
+      },
+    ]);
+    const orderLink = async (date: string) => {
+      const dep = await deposit(date, "50000", undefined, account(5));
+      return (
+        await cmd({
+          type: "invoice.link",
+          id: randomUUID(),
+          entry_id: dep.id,
+          allocations: [{ invoice_id: orderInv, amount_cents: "50000" }],
+        })
+      ).links[0];
+    };
+    const linkA = await orderLink("2026-05-11");
+    const linkB = await orderLink("2026-05-12");
+    check(
+      [
+        (await planFor(linkA.id)).amount_cents,
+        (await planFor(linkB.id)).amount_cents,
+      ],
+      ["20000", "50000"],
+    );
+    // B is sent while A waits for a retry: A still asks for 200.00, never another 500.00.
+    await asSystem(async () => {
+      await db.exec("BEGIN");
+      await db.query(
+        "SELECT set_config('accounting.action','invoice_source.sync',true)",
+      );
+      await db.query(
+        "UPDATE accounting.invoice_payments SET sync_state='synced',external_payment_id='pm-pay-b' WHERE id=$1",
+        [linkB.id],
+      );
+      await db.exec("COMMIT");
+    });
+    check((await planFor(linkA.id)).amount_cents, "20000");
+
+    // Part paid to the owner personally: booked for what the source shows paid, and again when the rest arrives.
+    const ownerRow = (payments: object[], status = "issued") => ({
+      id: partInv.owner,
+      number: "INV-22",
+      project: "proj-part",
+      issued: "2026-05-01",
+      status,
+      total: "40000",
+      payments,
+      lines: [{ type: "hourly", amount_cents: "40000" }],
+    });
+    await mirror(source, [
+      ownerRow([
+        { id: "pay-own-1", amount_cents: "15000", paid_date: "2026-05-12" },
+      ]),
+    ]);
+    check((await row(partInv.owner)).unexplained_cents, "15000");
+    await rejects(settle(partInv.owner, "shortfall"), /ACCT_SETTLE_NOT_PAID/);
+    const ownerPart = await settle(partInv.owner, "owner");
+    const ownerPartEntry = await detail(ownerPart.entry_id);
+    check(
+      [
+        ownerPartEntry.status,
+        ownerPartEntry.entry_date,
+        ownerPartEntry.memo,
+        ownerPart.amount_cents,
+      ],
+      [
+        "posted",
+        "2026-05-12",
+        "INV-22 part paid ($150.00) to the owner personally",
+        "15000",
+      ],
+    );
+    check(await entryLines(ownerPart.entry_id), [
+      [distributions, "15000"],
+      [account(5), "-15000"],
+    ]);
+    check(await pushes(ownerPart.link_id), false);
+    check(await row(partInv.owner), undefined);
+    await rejects(settle(partInv.owner, "owner"), /ACCT_SETTLE_NOT_PAID/);
+    // The client pays the rest to the owner too: the second payment is booked on its own, once.
+    await asSystem(async () => {
+      await db.exec("BEGIN");
+      await db.query(
+        "SELECT set_config('accounting.action','invoice_source.sync',true)",
+      );
+      await db.query(
+        "UPDATE accounting.invoices SET status='paid',payments=$2 WHERE id=$1",
+        [
+          partInv.owner,
+          JSON.stringify([
+            { id: "pay-own-1", amount_cents: "15000", paid_date: "2026-05-12" },
+            { id: "pay-own-2", amount_cents: "25000", paid_date: "2026-05-15" },
+          ]),
+        ],
+      );
+      await db.exec("COMMIT");
+    });
+    check(
+      [
+        (await row(partInv.owner)).paid_in_full,
+        (await row(partInv.owner)).unexplained_cents,
+      ],
+      [true, "25000"],
+    );
+    const ownerRest = await settle(partInv.owner, "owner");
+    check(
+      [(await detail(ownerRest.entry_id)).memo, ownerRest.amount_cents],
+      ["INV-22 paid to the owner personally", "25000"],
+    );
+    check(await row(partInv.owner), undefined);
+    await rejects(settle(partInv.owner, "owner"), /ACCT_SETTLE_NOTHING_OWED/);
+
     // Alex's digest carries the backlog as one info item.
     const attention = await one<any>("SELECT accounting.attention('{}') r");
     const unexplained = attention.items.filter(
       (i: any) => i.kind === "invoice_paid_unexplained",
     );
     check([unexplained.length, unexplained[0]?.severity], [1, "info"]);
+    // Its amount is what the source shows paid beyond the links, part paid invoices included.
+    const listedNow = (await unsettled()).unsettled;
+    check(
+      unexplained[0]?.amount_cents,
+      String(
+        listedNow.reduce(
+          (sum: number, u: any) => sum + Number(u.unexplained_cents),
+          0,
+        ),
+      ),
+    );
 
     console.log(`Invoice sources and deposit links: ${checks} checks passed.`);
   } finally {

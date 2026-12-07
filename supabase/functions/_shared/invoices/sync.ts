@@ -120,7 +120,7 @@ export async function runInvoiceSources(options: {
   only?: string;
   /** Ignore the hourly cadence. */
   force?: boolean;
-  /** Push waiting links without pulling. */
+  /** Started by a link change: it still pulls first, and only reports "pushed" instead of "synced". */
   pushOnly?: boolean;
   newRunId?: () => string;
 }): Promise<InvoiceRunResult> {
@@ -170,9 +170,11 @@ export async function runInvoiceSources(options: {
         await options.rpc({ action: "push", id, run_id: run, results });
         result.pushed += results.length;
       };
-      await push(lease.pushes);
-      if (options.pushOnly) result.status = "pushed";
-      else {
+      // Pull before any push, also right after the owner links: a payment
+      // recorded at the source by hand since the last pull must be in the
+      // mirror before the books decide what to record there, or the same
+      // money is recorded twice.
+      {
         const invoices = await client.invoices();
         const from =
           lease.history_start ?? `${Number(lease.today.slice(0, 4)) - 3}-01-01`;
@@ -194,7 +196,7 @@ export async function runInvoiceSources(options: {
           changed: done.changed,
           removed: done.removed,
           linked: done.linked,
-          status: "synced",
+          status: options.pushOnly ? "pushed" : "synced",
         });
         await push(done.pushes);
       }
